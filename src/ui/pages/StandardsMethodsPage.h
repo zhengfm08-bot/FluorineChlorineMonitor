@@ -91,10 +91,10 @@ private:
     void setupChart();
     void initDefaultData();
 
-    void appendFluorineRow(const QString &name, double trueDryUgG);
-    void appendChlorineRow(const QString &name, double trueDryPct);
+    void appendFluorineRow(const QString &name, double trueDryUgG, int dbId = -1);
+    void appendChlorineRow(const QString &name, double trueDryPct, int dbId = -1);
     void appendMethodRow(const QString &name, double fSlope, double fIntercept,
-                         double clSlope, double clIntercept);
+                         double clSlope, double clIntercept, int dbId = -1);
 
     void updateFitChartPreview();
 

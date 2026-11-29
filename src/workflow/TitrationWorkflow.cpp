@@ -44,7 +44,9 @@ void TitrationWorkflow::startTask(TitrationTaskType taskType,
 
     m_titrationStepsUsed = 0;
     m_clCurvePts.clear();
+    m_clCurveDerivs.clear();
     m_calcClAirDried = 0.0;
+    m_calcClAgno3VolMl = 0.0;
     m_calcCltEndpoint = m_refCltEndpointMv;
 
     // 离线模拟时的等当点体积（Clt 使用 5mL 标液约 2.5mL，样品约 1.45mL）
@@ -81,6 +83,14 @@ void TitrationWorkflow::stopTask() {
 
 void TitrationWorkflow::onTelemetryUpdated(const ModbusTelemetry &telemetry) {
     m_latestTelemetry = telemetry;
+}
+
+QList<double> TitrationWorkflow::fkVoltagesMv() const {
+    QList<double> vols;
+    for (const QPointF &pt : m_fkLgCPoints) {
+        vols.append(pt.y());
+    }
+    return vols;
 }
 
 void TitrationWorkflow::sendPlungerVolumeMl(quint16 regAddr, double volMl) {
@@ -469,6 +479,7 @@ void TitrationWorkflow::onTick() {
                 deriv = (dv > 1e-6) ? (de / dv) : 0.0;
             }
             m_clCurvePts.append(QPointF(currentVolMl, mv));
+            m_clCurveDerivs.append(qMax(0.0, deriv));
             emit chlorinePointRecorded(currentVolMl, mv, qMax(0.0, deriv));
 
             // 判定是否已越过终点突跃且体积充足（或达到注射泵上限）
@@ -479,6 +490,7 @@ void TitrationWorkflow::onTick() {
                 double endVolMl = currentVolMl;
                 double endMv = m_refCltEndpointMv;
                 fitTitrationEndpoint(m_clCurvePts, endVolMl, endMv);
+                m_calcClAgno3VolMl = endVolMl;
                 m_calcCltEndpoint = endMv;
 
                 if (m_taskType == TitrationTaskType::SampleTitration) {

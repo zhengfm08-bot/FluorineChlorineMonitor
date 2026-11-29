@@ -9,14 +9,16 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-# 查找 Qt6 或 Qt5 核心库、串口库、网络库和图表库
-find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets SerialPort Network Charts)
-find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets SerialPort Network Charts)
+# 查找 Qt6 或 Qt5 核心库、串口库、网络库、图表库和数据库模块
+find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets SerialPort Network Charts Sql)
+find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets SerialPort Network Charts Sql)
 
 set(PROJECT_SOURCES
     src/main.cpp
     src/style/AppStyle.h
     src/models/ExperimentModels.h
+    src/db/DatabaseManager.h
+    src/db/DatabaseManager.cpp
     src/comm/ModbusProtocol.h
     src/comm/ModbusClient.h
     src/comm/ModbusClient.cpp
@@ -50,4 +52,5 @@ target_link_libraries(FluorineChlorineMonitor PRIVATE
     Qt${QT_VERSION_MAJOR}::SerialPort
     Qt${QT_VERSION_MAJOR}::Network
     Qt${QT_VERSION_MAJOR}::Charts
+    Qt${QT_VERSION_MAJOR}::Sql
 )

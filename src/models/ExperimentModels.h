@@ -25,6 +25,7 @@ enum TableCol {
     ColTestType,     ///< 测试项（"样品测试" / "Fk+Clt" / "仅Fk" / "仅Clt"）
     ColMethod,       ///< 分析方法名称（仅"样品测试"有效）
     ColStatus,       ///< 当前阶段状态徽章（分解中 / 滴定中 / 滴定完成 / 空）
+    ColCupChannel,   ///< 样品测试集液杯通道（1号 / 2号）
     ColSampleName,   ///< 样品名称或标液名称
     ColWeight,       ///< 称样重量 (mg)
     ColWater,        ///< 样品水份含量 (%)
@@ -32,8 +33,18 @@ enum TableCol {
     ColFDry,         ///< 氟干基含量 (mg/kg)
     ColClAirDried,   ///< 氯空干基含量 (mg/kg) 或 Fk+Clt 测得的银电极终点电压
     ColClDry,        ///< 氯干基含量 (mg/kg)
+    ColFkV1,         ///< Fk 滴定第 1 次电压 (mV)
+    ColFkV2,         ///< Fk 滴定第 2 次电压 (mV)
+    ColFkV3,         ///< Fk 滴定第 3 次电压 (mV)
+    ColFkV4,         ///< Fk 滴定第 4 次电压 (mV)
+    ColFkV5,         ///< Fk 滴定第 5 次电压 (mV)
+    ColSampleFE1,    ///< 样品氟测试第 1 次电位 E1 (mV)
+    ColSampleFE2,    ///< 样品氟测试第 2 次电位 E2 (mV)
+    ColClAgno3Vol,   ///< 氯滴定硝酸银消耗量 (mL)
+    ColClEndpointMv, ///< 氯滴定终点电压 (mV)
     ColTestTime,     ///< 测试完成时间
     ColOperator,     ///< 操作员姓名
+    ColRemark,       ///< 备注
     ColCount         ///< 总列数
 };
 

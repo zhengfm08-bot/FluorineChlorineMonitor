@@ -1,4 +1,4 @@
-QT       += core gui widgets serialport network charts
+QT       += core gui widgets serialport network charts sql
 
 CONFIG   += c++17
 
@@ -10,6 +10,7 @@ INCLUDEPATH += $$PWD/src
 HEADERS  += \
     src/style/AppStyle.h \
     src/models/ExperimentModels.h \
+    src/db/DatabaseManager.h \
     src/comm/ModbusProtocol.h \
     src/comm/ModbusClient.h \
     src/ui/AnalyzerMainWindow.h \
@@ -23,6 +24,7 @@ HEADERS  += \
 
 SOURCES  += \
     src/main.cpp \
+    src/db/DatabaseManager.cpp \
     src/comm/ModbusClient.cpp \
     src/ui/AnalyzerMainWindow.cpp \
     src/ui/pages/ExperimentPage.cpp \

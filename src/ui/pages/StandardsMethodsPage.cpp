@@ -4,6 +4,7 @@
  */
 
 #include "StandardsMethodsPage.h"
+#include "db/DatabaseManager.h"
 
 #include <QDialog>
 #include <QDoubleSpinBox>
@@ -34,8 +35,49 @@ StandardsMethodsPage::StandardsMethodsPage(QWidget *parent)
     connect(m_chartModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &StandardsMethodsPage::onChartTypeChanged);
 
+    connect(m_fStdTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
+        if (m_isUpdatingTables || !item) return;
+        const int row = item->row();
+        auto *nameItem = m_fStdTable->item(row, 0);
+        auto *valItem = m_fStdTable->item(row, 1);
+        if (!nameItem || !valItem) return;
+        const int dbId = nameItem->data(Qt::UserRole).toInt();
+        bool ok = false;
+        const double val = valItem->text().toDouble(&ok);
+        if (dbId > 0 && ok) {
+            DatabaseManager::instance().updateFluorineStandard(dbId, nameItem->text(), val);
+        }
+    });
+
+    connect(m_clStdTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
+        if (m_isUpdatingTables || !item) return;
+        const int row = item->row();
+        auto *nameItem = m_clStdTable->item(row, 0);
+        auto *valItem = m_clStdTable->item(row, 1);
+        if (!nameItem || !valItem) return;
+        const int dbId = nameItem->data(Qt::UserRole).toInt();
+        bool ok = false;
+        const double val = valItem->text().toDouble(&ok);
+        if (dbId > 0 && ok) {
+            DatabaseManager::instance().updateChlorineStandard(dbId, nameItem->text(), val);
+        }
+    });
+
     connect(m_methodTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
         if (m_isUpdatingTables || !item) return;
+        const int row = item->row();
+        auto *nameItem = m_methodTable->item(row, 0);
+        if (!nameItem) return;
+        const int dbId = nameItem->data(Qt::UserRole).toInt();
+        if (dbId > 0 && m_methodTable->item(row, 4)) {
+            DatabaseManager::instance().updateMethod(
+                dbId,
+                nameItem->text().trimmed(),
+                m_methodTable->item(row, 1)->text().toDouble(),
+                m_methodTable->item(row, 2)->text().toDouble(),
+                m_methodTable->item(row, 3)->text().toDouble(),
+                m_methodTable->item(row, 4)->text().toDouble());
+        }
         if (item->column() == 0) {
             emit methodsChanged(methodNames());
         }
@@ -246,29 +288,46 @@ void StandardsMethodsPage::setupChart() {
 void StandardsMethodsPage::initDefaultData() {
     m_isUpdatingTables = true;
 
-    // 预置典型氟标样（仅名称、干基值 μg/g）
-    appendFluorineRow("GBW11121 煤标样-低氟", 48.0);
-    appendFluorineRow("GBW11122 煤标样-中氟", 125.0);
-    appendFluorineRow("GBW11123 煤标样-高氟", 268.0);
+    auto &db = DatabaseManager::instance();
+    if (db.isOpen()) {
+        const auto fList = db.loadFluorineStandards();
+        for (const auto &rec : fList) {
+            appendFluorineRow(rec.name, rec.dryValue, rec.id);
+        }
+        const auto clList = db.loadChlorineStandards();
+        for (const auto &rec : clList) {
+            appendChlorineRow(rec.name, rec.dryValue, rec.id);
+        }
+        const auto mList = db.loadMethods();
+        for (const auto &rec : mList) {
+            appendMethodRow(rec.name, rec.fSlope, rec.fIntercept, rec.clSlope, rec.clIntercept, rec.id);
+        }
+        if (m_methodTable->rowCount() > 0) {
+            m_methodTable->selectRow(0);
+        }
+    } else {
+        appendFluorineRow("GBW11121 煤标样-低氟", 48.0);
+        appendFluorineRow("GBW11122 煤标样-中氟", 125.0);
+        appendFluorineRow("GBW11123 煤标样-高氟", 268.0);
 
-    // 预置典型氯标样（仅名称、干基值 %）
-    appendChlorineRow("GBW11125 煤标样-低氯", 0.0320);
-    appendChlorineRow("GBW11126 煤标样-中氯", 0.1180);
-    appendChlorineRow("GBW11127 煤标样-高氯", 0.2850);
+        appendChlorineRow("GBW11125 煤标样-低氯", 0.0320);
+        appendChlorineRow("GBW11126 煤标样-中氯", 0.1180);
+        appendChlorineRow("GBW11127 煤标样-高氯", 0.2850);
 
-    // 预置分析方法
-    appendMethodRow("煤炭氟氯标准方法", 1.0185, 0.3500, 1.0218, 0.0003);
-    appendMethodRow("矿石精粉通用方法", 1.0000, 0.0000, 1.0000, 0.0000);
-    m_methodTable->selectRow(0);
+        appendMethodRow("煤炭氟氯标准方法", 1.0185, 0.3500, 1.0218, 0.0003);
+        appendMethodRow("矿石精粉通用方法", 1.0000, 0.0000, 1.0000, 0.0000);
+        m_methodTable->selectRow(0);
+    }
 
     m_isUpdatingTables = false;
 }
 
-void StandardsMethodsPage::appendFluorineRow(const QString &name, double trueDryUgG) {
+void StandardsMethodsPage::appendFluorineRow(const QString &name, double trueDryUgG, int dbId) {
     const int row = m_fStdTable->rowCount();
     m_fStdTable->insertRow(row);
 
     auto *nameItem = new QTableWidgetItem(name);
+    nameItem->setData(Qt::UserRole, dbId);
     auto *trueItem = new QTableWidgetItem(QString::number(trueDryUgG, 'f', 2));
     nameItem->setTextAlignment(Qt::AlignCenter);
     trueItem->setTextAlignment(Qt::AlignCenter);
@@ -277,11 +336,12 @@ void StandardsMethodsPage::appendFluorineRow(const QString &name, double trueDry
     m_fStdTable->setItem(row, 1, trueItem);
 }
 
-void StandardsMethodsPage::appendChlorineRow(const QString &name, double trueDryPct) {
+void StandardsMethodsPage::appendChlorineRow(const QString &name, double trueDryPct, int dbId) {
     const int row = m_clStdTable->rowCount();
     m_clStdTable->insertRow(row);
 
     auto *nameItem = new QTableWidgetItem(name);
+    nameItem->setData(Qt::UserRole, dbId);
     auto *trueItem = new QTableWidgetItem(QString::number(trueDryPct, 'f', 4));
     nameItem->setTextAlignment(Qt::AlignCenter);
     trueItem->setTextAlignment(Qt::AlignCenter);
@@ -291,7 +351,7 @@ void StandardsMethodsPage::appendChlorineRow(const QString &name, double trueDry
 }
 
 void StandardsMethodsPage::appendMethodRow(const QString &name, double fSlope, double fIntercept,
-                                           double clSlope, double clIntercept) {
+                                           double clSlope, double clIntercept, int dbId) {
     const int row = m_methodTable->rowCount();
     m_methodTable->insertRow(row);
 
@@ -304,6 +364,9 @@ void StandardsMethodsPage::appendMethodRow(const QString &name, double fSlope, d
     };
     for (int c = 0; c < vals.size(); ++c) {
         auto *it = new QTableWidgetItem(vals[c]);
+        if (c == 0) {
+            it->setData(Qt::UserRole, dbId);
+        }
         it->setTextAlignment(Qt::AlignCenter);
         m_methodTable->setItem(row, c, it);
     }
@@ -409,6 +472,17 @@ AnalysisMethodParams StandardsMethodsPage::fitFromExperimentSamples(
     }
     m_isUpdatingTables = false;
 
+    const int dbId = m_methodTable->item(methodRow, 0)->data(Qt::UserRole).toInt();
+    if (dbId > 0) {
+        DatabaseManager::instance().updateMethod(
+            dbId,
+            m_methodTable->item(methodRow, 0)->text().trimmed(),
+            m_methodTable->item(methodRow, 1)->text().toDouble(),
+            m_methodTable->item(methodRow, 2)->text().toDouble(),
+            m_methodTable->item(methodRow, 3)->text().toDouble(),
+            m_methodTable->item(methodRow, 4)->text().toDouble());
+    }
+
     if (fFit.valid && !clFit.valid) {
         m_chartModeCombo->setCurrentIndex(0);
     } else if (!fFit.valid && clFit.valid) {
@@ -469,7 +543,14 @@ void StandardsMethodsPage::onAddFluorineStandard() {
     if (dlg.exec() == QDialog::Accepted) {
         QString name = nameEdit->text().trimmed();
         if (name.isEmpty()) name = QString("氟标样-%1").arg(m_fStdTable->rowCount() + 1);
-        appendFluorineRow(name, trueSpin->value());
+        const int dbId = DatabaseManager::instance().addFluorineStandard(name, trueSpin->value());
+        if (DatabaseManager::instance().isOpen() && dbId < 0) {
+            QMessageBox::warning(this, "添加失败", QString("氟标样「%1」已存在或写入数据库失败！").arg(name));
+            return;
+        }
+        m_isUpdatingTables = true;
+        appendFluorineRow(name, trueSpin->value(), dbId);
+        m_isUpdatingTables = false;
     }
 }
 
@@ -478,6 +559,12 @@ void StandardsMethodsPage::onDeleteFluorineStandard() {
     if (row < 0) {
         QMessageBox::information(this, "提示", "请先选中要删除的氟标样行！");
         return;
+    }
+    if (auto *item = m_fStdTable->item(row, 0)) {
+        const int dbId = item->data(Qt::UserRole).toInt();
+        if (dbId > 0) {
+            DatabaseManager::instance().deleteFluorineStandard(dbId);
+        }
     }
     m_fStdTable->removeRow(row);
 }
@@ -518,7 +605,14 @@ void StandardsMethodsPage::onAddChlorineStandard() {
     if (dlg.exec() == QDialog::Accepted) {
         QString name = nameEdit->text().trimmed();
         if (name.isEmpty()) name = QString("氯标样-%1").arg(m_clStdTable->rowCount() + 1);
-        appendChlorineRow(name, trueSpin->value());
+        const int dbId = DatabaseManager::instance().addChlorineStandard(name, trueSpin->value());
+        if (DatabaseManager::instance().isOpen() && dbId < 0) {
+            QMessageBox::warning(this, "添加失败", QString("氯标样「%1」已存在或写入数据库失败！").arg(name));
+            return;
+        }
+        m_isUpdatingTables = true;
+        appendChlorineRow(name, trueSpin->value(), dbId);
+        m_isUpdatingTables = false;
     }
 }
 
@@ -527,6 +621,12 @@ void StandardsMethodsPage::onDeleteChlorineStandard() {
     if (row < 0) {
         QMessageBox::information(this, "提示", "请先选中要删除的氯标样行！");
         return;
+    }
+    if (auto *item = m_clStdTable->item(row, 0)) {
+        const int dbId = item->data(Qt::UserRole).toInt();
+        if (dbId > 0) {
+            DatabaseManager::instance().deleteChlorineStandard(dbId);
+        }
     }
     m_clStdTable->removeRow(row);
 }
@@ -559,8 +659,13 @@ void StandardsMethodsPage::onAddMethod() {
     if (dlg.exec() == QDialog::Accepted) {
         QString name = nameEdit->text().trimmed();
         if (name.isEmpty()) name = QString("自定义方法-%1").arg(m_methodTable->rowCount() + 1);
+        const int dbId = DatabaseManager::instance().addMethod(name, 1.0, 0.0, 1.0, 0.0);
+        if (DatabaseManager::instance().isOpen() && dbId < 0) {
+            QMessageBox::warning(this, "添加失败", QString("方法「%1」已存在或写入数据库失败！").arg(name));
+            return;
+        }
         m_isUpdatingTables = true;
-        appendMethodRow(name, 1.0, 0.0, 1.0, 0.0);
+        appendMethodRow(name, 1.0, 0.0, 1.0, 0.0, dbId);
         m_methodTable->selectRow(m_methodTable->rowCount() - 1);
         m_isUpdatingTables = false;
         emit methodsChanged(methodNames());
@@ -576,6 +681,12 @@ void StandardsMethodsPage::onDeleteMethod() {
     if (m_methodTable->rowCount() <= 1) {
         QMessageBox::warning(this, "提示", "至少保留一个分析方法！");
         return;
+    }
+    if (auto *item = m_methodTable->item(row, 0)) {
+        const int dbId = item->data(Qt::UserRole).toInt();
+        if (dbId > 0) {
+            DatabaseManager::instance().deleteMethod(dbId);
+        }
     }
     m_methodTable->removeRow(row);
     emit methodsChanged(methodNames());

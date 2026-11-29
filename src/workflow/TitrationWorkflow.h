@@ -72,6 +72,13 @@ public:
 
     bool isRunning() const { return m_phase != TitrationPhase::Idle && m_phase != TitrationPhase::Completed; }
     int currentCupChannel() const { return m_cupChannel; }
+    QList<double> fkVoltagesMv() const;
+    double sampleFE1Mv() const { return m_sampleE1Mv; }
+    double sampleFE2Mv() const { return m_sampleE2Mv; }
+    double clAgno3VolMl() const { return m_calcClAgno3VolMl; }
+    double clEndpointMv() const { return m_calcCltEndpoint; }
+    const QList<QPointF>& clCurvePoints() const { return m_clCurvePts; }
+    const QList<double>& clCurveDerivs() const { return m_clCurveDerivs; }
 
     /// 根据滴定曲线 (V_mL, E_mV) 拟合终点附近的微商峰值，确认终点体积与终点电压
     static void fitTitrationEndpoint(const QList<QPointF> &volVoltagePts,
@@ -151,6 +158,8 @@ private:
     int m_titrationStepsUsed = 0;
     double m_simTrueEqVolMl = 1.85; ///< 离线模拟时的理论等当点体积
     QList<QPointF> m_clCurvePts;    ///< (体积 mL, 电压 mV)
+    QList<double> m_clCurveDerivs;  ///< 对应点的一阶微商 dE/dV
     double m_calcClAirDried = 0.0;
+    double m_calcClAgno3VolMl = 0.0;
     double m_calcCltEndpoint = 245.2;
 };

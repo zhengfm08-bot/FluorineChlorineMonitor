@@ -10,6 +10,7 @@
 #pragma once
 
 #include "comm/ModbusClient.h"
+#include "db/DatabaseManager.h"
 #include "models/ExperimentModels.h"
 #include "workflow/TitrationWorkflow.h"
 
@@ -35,6 +36,7 @@ using namespace QtCharts;
 
 class StandardsMethodsPage;
 class ParamsPage;
+struct ExperimentRecord;
 
 /**
  * @brief 实验主界面类
@@ -86,11 +88,10 @@ private:
 
     void setRowStatus(int row, const QString &status);
     int findNextPendingRow() const;
-    void appendTableRow(const QString &id, const QString &testType, const QString &methodName,
-                        const QString &status, const QString &name, const QString &weight,
-                        const QString &water, const QString &fAirVal, const QString &fDryVal,
-                        const QString &clAirVal, const QString &clDryVal,
-                        const QString &time, const QString &op);
+    void loadRecordsFromDatabase();
+    void syncRowToDatabase(int row) const;
+    void appendTableRow(const ExperimentRecord &rec);
+    void editRowRemark(int row);
     void reindexTableRows();
 
     QString rowMethodName(int row) const;
@@ -146,7 +147,9 @@ private:
     TitrationWorkflow *m_titrationWorkflow = nullptr;
     bool m_isRunning = false;
     bool m_isHeating = false;
+    bool m_isLoadingFromDb = false;
     int m_simTick = 0;
+    QList<ClTitrationPoint> m_simClPoints;
     int m_activeTestRow = -1;
     int m_workflowTargetRow = -1;
     int m_nextCupChannel = 1;
