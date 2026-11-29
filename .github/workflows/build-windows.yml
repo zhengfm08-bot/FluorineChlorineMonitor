@@ -13,13 +13,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 1. 强制使用 Python 3.12，避开 windows-latest 默认 Python 3.15 导致的 aqtinstall 报错
+      # 1. 强制使用 Python 3.12，避开默认 Python 3.15 导致的 aqtinstall 报错
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      # 2. 安装 Qt 6.8.3 LTS (MSVC 2022 64-bit) 与 Charts 模块
+      # 2. 自动激活当前环境预装的 MSVC 64 位编译器环境（兼容 VS 2022 / VS 2026）
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 3. 安装 Qt 6.8.3 LTS (MSVC 64-bit) 与 Charts 模块
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -30,22 +36,18 @@ jobs:
           modules: 'qtcharts'
           aqtversion: '==3.1.*'
 
-      # 3. CMake 配置（开启 /utf-8 防止 Windows MSVC 编译中文字符报错）
-      - name: Configure CMake
+      # 4. 使用 Ninja + MSVC 配置并编译 Release 版本（开启 /utf-8 支持中文）
+      - name: Configure and Build Release
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CXX_FLAGS="/utf-8" -DCMAKE_C_FLAGS="/utf-8"
-
-      # 4. 编译 Release 版本
-      - name: Build Release
-        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="/utf-8" -DCMAKE_C_FLAGS="/utf-8"
           cmake --build build --config Release
 
-      # 5. 收集 Qt 依赖库并打包为 ZIP
+      # 5. 收集 Qt 依赖库并打包为 ZIP（注意 Ninja 输出直接位于 build/ 目录，无 Release 子目录）
       - name: Deploy and Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/FluorineChlorineMonitor
-          Copy-Item build/Release/FluorineChlorineMonitor.exe dist/FluorineChlorineMonitor/
+          Copy-Item build/FluorineChlorineMonitor.exe dist/FluorineChlorineMonitor/
           windeployqt --release --no-translations dist/FluorineChlorineMonitor/FluorineChlorineMonitor.exe
           Compress-Archive -Path dist/FluorineChlorineMonitor/* -DestinationPath FluorineChlorineMonitor_Win64.zip
 
