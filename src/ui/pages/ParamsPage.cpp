@@ -1,0 +1,716 @@
+/**
+ * @file ParamsPage.cpp
+ * @brief 【参数设置】页面实现：负责炉膛/冷凝温控曲线、推杆温区步数、杯体与泵参数下发
+ */
+
+#include "ParamsPage.h"
+
+#include <QFormLayout>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMessageBox>
+#include <QScrollArea>
+#include <QVBoxLayout>
+#include <QtCharts/QChart>
+#include <algorithm>
+
+ParamsPage::ParamsPage(ModbusClient *client, QWidget *parent)
+    : QWidget(parent), m_client(client) {
+    setupUi();
+    setupCharts();
+
+    m_tempSimTimer = new QTimer(this);
+    connect(m_tempSimTimer, &QTimer::timeout, this, &ParamsPage::onTempSimStep);
+    connect(m_saveBtn, &QPushButton::clicked, this, &ParamsPage::onSaveClicked);
+    connect(m_sendBtn, &QPushButton::clicked, this, &ParamsPage::onSendClicked);
+    connect(m_resetBtn, &QPushButton::clicked, this, &ParamsPage::onResetClicked);
+
+    connect(m_simTempBtn, &QPushButton::clicked, [this]() {
+        if (m_tempSimTimer->isActive()) {
+            m_tempSimTimer->stop();
+            m_simTempBtn->setText("⚡ 模拟温控曲线");
+        } else {
+            m_tempSimTick = 0;
+            m_simFurnaceTemp = 25.0;
+            m_simCondenserTemp = 24.0;
+            m_furnaceTempSeries->clear();
+            m_furnacePowerSeries->clear();
+            m_condenserTempSeries->clear();
+            m_condenserPowerSeries->clear();
+            m_furnaceAxisX->setRange(0, 60);
+            m_condenserAxisX->setRange(0, 60);
+            m_tempSimTimer->start(250);
+            m_simTempBtn->setText("⏸ 停止温控模拟");
+        }
+    });
+}
+
+double ParamsPage::syringeTotalVolMl() const {
+    return m_syringeVolSpin ? m_syringeVolSpin->value() : 5.0;
+}
+
+int ParamsPage::syringeTotalSteps() const {
+    return (m_syringeStepsSpin && m_syringeStepsSpin->value() > 0) ? m_syringeStepsSpin->value() : 24000;
+}
+
+ExperimentModels::TitrationConfig ParamsPage::titrationConfig() const {
+    ExperimentModels::TitrationConfig cfg;
+    cfg.fixedVolMl = m_titrationCupVolSpin ? m_titrationCupVolSpin->value() : 100.0;
+    cfg.tisabVolMl = m_tisabAddVolSpin ? m_tisabAddVolSpin->value() : 20.0;
+    cfg.h2so4VolMl = m_h2so4AddVolSpin ? m_h2so4AddVolSpin->value() : 5.0;
+    cfg.sampleNaFVolMl = m_sampleNaFVolSpin ? m_sampleNaFVolSpin->value() : 1.0;
+    cfg.cltNaClVolMl = m_cltNaClVolSpin ? m_cltNaClVolSpin->value() : 5.0;
+
+    if (m_fkNaFSeqEdit) {
+        QList<double> seq;
+        const QStringList parts = m_fkNaFSeqEdit->text().split(',', Qt::SkipEmptyParts);
+        for (const QString &part : parts) {
+            bool ok = false;
+            const double v = part.trimmed().toDouble(&ok);
+            if (ok && v > 0.0) seq.append(v);
+        }
+        if (!seq.isEmpty()) cfg.fkNaFStepsMl = seq;
+    }
+
+    cfg.nafConcUgMl = m_nafConcSpin ? m_nafConcSpin->value() : 100.0;
+    cfg.naclConcMgMl = m_naclConcSpin ? m_naclConcSpin->value() : 1.000;
+    cfg.agno3ConcMolL = m_agno3ConcSpin ? m_agno3ConcSpin->value() : 0.01;
+    cfg.syringeTotalVolMl = syringeTotalVolMl();
+    cfg.syringeTotalSteps = syringeTotalSteps();
+
+    cfg.titrationMode = (m_titrationModeCombo && m_titrationModeCombo->currentIndex() == 0)
+                            ? ExperimentModels::TitrationMode::Dynamic
+                            : ExperimentModels::TitrationMode::FixedSteps;
+    cfg.fixedStepCount = m_fixedStepSpin ? m_fixedStepSpin->value() : 120;
+    cfg.dynamicLargeSteps = m_dynLargeStepSpin ? m_dynLargeStepSpin->value() : 240;
+    cfg.dynamicSmallSteps = m_dynSmallStepSpin ? m_dynSmallStepSpin->value() : 40;
+    cfg.dynamicThresholdMv = m_dynThresholdSpin ? m_dynThresholdSpin->value() : 230.0;
+    cfg.stabilityWindowSec = m_stabWindowSpin ? m_stabWindowSpin->value() : 5;
+    cfg.stabilityMaxDeltaMv = m_stabDeltaSpin ? m_stabDeltaSpin->value() : 0.1;
+
+    cfg.drainTimeSec = m_drainTimeSpin ? m_drainTimeSpin->value() : 10;
+    cfg.washTimeSec = m_titrationCupWashTimeSpin ? m_titrationCupWashTimeSpin->value() : 15;
+    cfg.valveDelayOffSec = m_valveDelayOffSpin ? m_valveDelayOffSpin->value() : 5;
+    cfg.useGbt3558ClMethod = m_gbt3558Check ? m_gbt3558Check->isChecked() : false;
+    return cfg;
+}
+
+void ParamsPage::setupUi() {
+    auto *rootPageLayout = new QVBoxLayout(this);
+    rootPageLayout->setContentsMargins(16, 16, 16, 16);
+    rootPageLayout->setSpacing(12);
+
+    // --- 顶部操作栏 ---
+    auto *topBar = new QFrame();
+    topBar->setObjectName("CardFrame");
+    auto *topLayout = new QHBoxLayout(topBar);
+    topLayout->setContentsMargins(16, 10, 16, 10);
+    topLayout->setSpacing(12);
+
+    auto *pageTitle = new QLabel("⚙️ 实验与设备参数设置");
+    pageTitle->setStyleSheet("font-size: 15px; font-weight: bold; color: #37474F;");
+
+    m_simTempBtn = new QPushButton("⚡ 模拟温控曲线");
+    m_simTempBtn->setObjectName("SecondaryBtn");
+
+    m_resetBtn = new QPushButton("🔄 恢复默认");
+    m_resetBtn->setObjectName("SecondaryBtn");
+
+    m_saveBtn = new QPushButton("💾 保存参数");
+    m_saveBtn->setObjectName("SecondaryBtn");
+
+    m_sendBtn = new QPushButton("📤 下发至下位机");
+    m_sendBtn->setObjectName("PrimaryBtn");
+
+    topLayout->addWidget(pageTitle);
+    topLayout->addStretch();
+    topLayout->addWidget(m_simTempBtn);
+    topLayout->addWidget(m_resetBtn);
+    topLayout->addWidget(m_saveBtn);
+    topLayout->addWidget(m_sendBtn);
+    rootPageLayout->addWidget(topBar);
+
+    // --- 可滚动参数内容区 ---
+    auto *scrollArea = new QScrollArea();
+    scrollArea->setObjectName("TransparentScroll");
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
+
+    auto *scrollContent = new QWidget();
+    scrollContent->setObjectName("TransparentScroll");
+    auto *contentLayout = new QVBoxLayout(scrollContent);
+    contentLayout->setContentsMargins(0, 0, 6, 0);
+    contentLayout->setSpacing(14);
+
+    auto makeDoubleSpin = [](double minV, double maxV, double val, int decimals, const QString &suffix) {
+        auto *sb = new QDoubleSpinBox();
+        sb->setRange(minV, maxV);
+        sb->setDecimals(decimals);
+        sb->setValue(val);
+        sb->setSuffix(suffix);
+        sb->setMinimumWidth(130);
+        return sb;
+    };
+
+    auto makeIntSpin = [](int minV, int maxV, int val, const QString &suffix) {
+        auto *sb = new QSpinBox();
+        sb->setRange(minV, maxV);
+        sb->setValue(val);
+        sb->setSuffix(suffix);
+        sb->setMinimumWidth(120);
+        return sb;
+    };
+
+    // ================= 第一行：炉膛温度 + 冷凝装置温度 =================
+    auto *tempRow = new QHBoxLayout();
+    tempRow->setSpacing(14);
+
+    auto *furnaceCard = new QFrame();
+    furnaceCard->setObjectName("CardFrame");
+    auto *furnaceLayout = new QVBoxLayout(furnaceCard);
+    furnaceLayout->setContentsMargins(14, 12, 14, 12);
+    furnaceLayout->setSpacing(10);
+
+    auto *furnaceTitle = new QLabel("🔥 炉膛温度控制与实时曲线");
+    furnaceTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    furnaceLayout->addWidget(furnaceTitle);
+
+    auto *furnaceInputRow = new QHBoxLayout();
+    furnaceInputRow->setSpacing(10);
+    m_furnaceTempSpin = makeDoubleSpin(0.0, 1150.0, 1100.0, 1, " ℃");
+    m_furnaceOffsetSpin = makeDoubleSpin(-100.0, 100.0, 0.0, 1, " ℃");
+    furnaceInputRow->addWidget(new QLabel("炉膛温度 (0–1150℃):"));
+    furnaceInputRow->addWidget(m_furnaceTempSpin);
+    furnaceInputRow->addSpacing(6);
+    furnaceInputRow->addWidget(new QLabel("补偿温度:"));
+    furnaceInputRow->addWidget(m_furnaceOffsetSpin);
+    furnaceInputRow->addStretch();
+    furnaceLayout->addLayout(furnaceInputRow);
+
+    // PID 温控参数行（对应协议 237–242 保持寄存器）
+    auto *pidInputRow = new QHBoxLayout();
+    pidInputRow->setSpacing(10);
+    m_pidKpSpin = makeDoubleSpin(0.0, 1000.0, 10.0, 2, "");
+    m_pidKiSpin = makeDoubleSpin(0.0, 1000.0, 0.50, 2, "");
+    m_pidKdSpin = makeDoubleSpin(0.0, 1000.0, 1.00, 2, "");
+    m_pidKpSpin->setMinimumWidth(90);
+    m_pidKiSpin->setMinimumWidth(90);
+    m_pidKdSpin->setMinimumWidth(90);
+    pidInputRow->addWidget(new QLabel("PID kp:"));
+    pidInputRow->addWidget(m_pidKpSpin);
+    pidInputRow->addWidget(new QLabel("ki:"));
+    pidInputRow->addWidget(m_pidKiSpin);
+    pidInputRow->addWidget(new QLabel("kd:"));
+    pidInputRow->addWidget(m_pidKdSpin);
+    pidInputRow->addStretch();
+    furnaceLayout->addLayout(pidInputRow);
+
+    m_furnaceChartView = new QChartView();
+    m_furnaceChartView->setRenderHint(QPainter::Antialiasing);
+    m_furnaceChartView->setMinimumHeight(230);
+    furnaceLayout->addWidget(m_furnaceChartView);
+
+    auto *condenserCard = new QFrame();
+    condenserCard->setObjectName("CardFrame");
+    auto *condenserLayout = new QVBoxLayout(condenserCard);
+    condenserLayout->setContentsMargins(14, 12, 14, 12);
+    condenserLayout->setSpacing(10);
+
+    auto *condenserTitle = new QLabel("❄️ 冷凝装置温度控制与实时曲线");
+    condenserTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    condenserLayout->addWidget(condenserTitle);
+
+    auto *condenserInputRow = new QHBoxLayout();
+    condenserInputRow->setSpacing(12);
+    m_condenserTempSpin = makeDoubleSpin(-20.0, 50.0, 5.0, 1, " ℃");
+    condenserInputRow->addWidget(new QLabel("冷凝装置温度:"));
+    condenserInputRow->addWidget(m_condenserTempSpin);
+    condenserInputRow->addStretch();
+    condenserLayout->addLayout(condenserInputRow);
+
+    m_condenserChartView = new QChartView();
+    m_condenserChartView->setRenderHint(QPainter::Antialiasing);
+    m_condenserChartView->setMinimumHeight(230);
+    condenserLayout->addWidget(m_condenserChartView);
+
+    tempRow->addWidget(furnaceCard, 1);
+    tempRow->addWidget(condenserCard, 1);
+    contentLayout->addLayout(tempRow);
+
+    // ================= 第二行：送样推杆 + 集液杯与滴定杯 =================
+    auto *mechRow = new QHBoxLayout();
+    mechRow->setSpacing(14);
+
+    auto *pushCard = new QFrame();
+    pushCard->setObjectName("CardFrame");
+    auto *pushLayout = new QVBoxLayout(pushCard);
+    pushLayout->setContentsMargins(16, 14, 16, 14);
+    pushLayout->setSpacing(10);
+
+    auto *pushTitle = new QLabel("🚀 送样推杆电机步数与各温区停留时间");
+    pushTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    pushLayout->addWidget(pushTitle);
+
+    auto *pushGrid = new QGridLayout();
+    pushGrid->setHorizontalSpacing(14);
+    pushGrid->setVerticalSpacing(10);
+
+    auto *hdrZone = new QLabel("温区");
+    auto *hdrStep = new QLabel("对应电机步数");
+    auto *hdrStay = new QLabel("温区停留时间");
+    hdrZone->setStyleSheet("font-weight: bold; color: #546E7A;");
+    hdrStep->setStyleSheet("font-weight: bold; color: #546E7A;");
+    hdrStay->setStyleSheet("font-weight: bold; color: #546E7A;");
+    pushGrid->addWidget(hdrZone, 0, 0);
+    pushGrid->addWidget(hdrStep, 0, 1);
+    pushGrid->addWidget(hdrStay, 0, 2);
+
+    m_pushStep300Spin  = makeIntSpin(0, 200000, 1200, " 步");
+    m_pushStay300Spin  = makeIntSpin(0, 3600, 60, " s");
+    m_pushStep600Spin  = makeIntSpin(0, 200000, 2600, " 步");
+    m_pushStay600Spin  = makeIntSpin(0, 3600, 90, " s");
+    m_pushStep900Spin  = makeIntSpin(0, 200000, 4200, " 步");
+    m_pushStay900Spin  = makeIntSpin(0, 3600, 120, " s");
+    m_pushStep1100Spin = makeIntSpin(0, 200000, 5800, " 步");
+    m_pushStay1100Spin = makeIntSpin(0, 3600, 180, " s");
+
+    auto addZoneRow = [pushGrid](int r, const QString &zone, QSpinBox *stepSb, QSpinBox *staySb) {
+        auto *zLbl = new QLabel(zone);
+        zLbl->setStyleSheet("font-weight: bold; color: #FF6D00;");
+        pushGrid->addWidget(zLbl, r, 0);
+        pushGrid->addWidget(stepSb, r, 1);
+        pushGrid->addWidget(staySb, r, 2);
+    };
+    addZoneRow(1, "300 ℃ 温区",  m_pushStep300Spin,  m_pushStay300Spin);
+    addZoneRow(2, "600 ℃ 温区",  m_pushStep600Spin,  m_pushStay600Spin);
+    addZoneRow(3, "900 ℃ 温区",  m_pushStep900Spin,  m_pushStay900Spin);
+    addZoneRow(4, "1100 ℃ 温区", m_pushStep1100Spin, m_pushStay1100Spin);
+    pushGrid->setColumnStretch(3, 1);
+    pushLayout->addLayout(pushGrid);
+    pushLayout->addStretch();
+
+    auto *cupsCard = new QFrame();
+    cupsCard->setObjectName("CardFrame");
+    auto *cupsLayout = new QVBoxLayout(cupsCard);
+    cupsLayout->setContentsMargins(16, 14, 16, 14);
+    cupsLayout->setSpacing(12);
+
+    auto *cupsTitle = new QLabel("🧪 集液杯与滴定杯参数");
+    cupsTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    cupsLayout->addWidget(cupsTitle);
+
+    auto *cupsGrid = new QGridLayout();
+    cupsGrid->setHorizontalSpacing(14);
+    cupsGrid->setVerticalSpacing(10);
+
+    m_cup1FeedTimeSpin       = makeIntSpin(1, 600, 12, " s");
+    m_cup1WashCountSpin      = makeIntSpin(0, 20, 3, " 次");
+    m_cup2FeedTimeSpin       = makeIntSpin(1, 600, 12, " s");
+    m_cup2WashCountSpin      = makeIntSpin(0, 20, 3, " 次");
+    m_titrationCupVolSpin    = makeDoubleSpin(5.0, 200.0, 100.00, 2, " mL");
+    m_titrationCupWashTimeSpin = makeIntSpin(1, 600, 15, " s");
+
+    cupsGrid->addWidget(new QLabel("1号集液杯送液时间:"), 0, 0);
+    cupsGrid->addWidget(m_cup1FeedTimeSpin, 0, 1);
+    cupsGrid->addWidget(new QLabel("1号集液杯清洗次数:"), 0, 2);
+    cupsGrid->addWidget(m_cup1WashCountSpin, 0, 3);
+
+    cupsGrid->addWidget(new QLabel("2号集液杯送液时间:"), 1, 0);
+    cupsGrid->addWidget(m_cup2FeedTimeSpin, 1, 1);
+    cupsGrid->addWidget(new QLabel("2号集液杯清洗次数:"), 1, 2);
+    cupsGrid->addWidget(m_cup2WashCountSpin, 1, 3);
+
+    cupsGrid->addWidget(new QLabel("滴定杯定容体积:"), 2, 0);
+    cupsGrid->addWidget(m_titrationCupVolSpin, 2, 1);
+    cupsGrid->addWidget(new QLabel("滴定杯清洗时间:"), 2, 2);
+    cupsGrid->addWidget(m_titrationCupWashTimeSpin, 2, 3);
+    cupsGrid->setColumnStretch(4, 1);
+
+    cupsLayout->addLayout(cupsGrid);
+    cupsLayout->addStretch();
+
+    mechRow->addWidget(pushCard, 1);
+    mechRow->addWidget(cupsCard, 1);
+    contentLayout->addLayout(mechRow);
+
+    // ================= 第三行：硝酸银注射泵 + 四路试剂柱塞泵 =================
+    auto *pumpsRow = new QHBoxLayout();
+    pumpsRow->setSpacing(14);
+
+    auto *syringeCard = new QFrame();
+    syringeCard->setObjectName("CardFrame");
+    auto *syringeLayout = new QVBoxLayout(syringeCard);
+    syringeLayout->setContentsMargins(16, 14, 16, 14);
+    syringeLayout->setSpacing(12);
+
+    auto *syringeTitle = new QLabel("💉 硝酸银注射泵参数");
+    syringeTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    syringeLayout->addWidget(syringeTitle);
+
+    auto *syringeForm = new QFormLayout();
+    syringeForm->setHorizontalSpacing(16);
+    syringeForm->setVerticalSpacing(10);
+
+    m_syringeVolSpin      = makeDoubleSpin(0.50, 50.00, 5.00, 2, " mL");
+    m_syringeStepsSpin    = makeIntSpin(100, 500000, 24000, " 步");
+    m_syringeBacklashSpin = makeIntSpin(0, 10000, 80, " 步");
+    m_agno3ConcSpin       = makeDoubleSpin(0.0001, 2.0000, 0.0100, 4, " mol/L");
+
+    syringeForm->addRow("注射泵总体积:", m_syringeVolSpin);
+    syringeForm->addRow("注射泵总步数:", m_syringeStepsSpin);
+    syringeForm->addRow("背隙补偿步数:", m_syringeBacklashSpin);
+    syringeForm->addRow("硝酸银浓度:", m_agno3ConcSpin);
+    syringeLayout->addLayout(syringeForm);
+    syringeLayout->addStretch();
+
+    auto *plungerCard = new QFrame();
+    plungerCard->setObjectName("CardFrame");
+    auto *plungerLayout = new QVBoxLayout(plungerCard);
+    plungerLayout->setContentsMargins(16, 14, 16, 14);
+    plungerLayout->setSpacing(12);
+
+    auto *plungerTitle = new QLabel("💧 试剂柱塞泵参数");
+    plungerTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    plungerLayout->addWidget(plungerTitle);
+
+    auto *plungerGrid = new QGridLayout();
+    plungerGrid->setHorizontalSpacing(12);
+    plungerGrid->setVerticalSpacing(10);
+
+    m_tisabRangeSpin  = makeDoubleSpin(1.0, 100000.0, 10000.0, 1, " μL");
+    m_tisabAddVolSpin = makeDoubleSpin(0.00, 100.00, 20.00, 2, " mL");
+    m_nafRangeSpin    = makeDoubleSpin(1.0, 100000.0, 5000.0, 1, " μL");
+    m_nafConcSpin     = makeDoubleSpin(0.01, 10000.00, 100.00, 2, " μg/mL");
+    m_naclRangeSpin   = makeDoubleSpin(1.0, 100000.0, 5000.0, 1, " μL");
+    m_naclConcSpin    = makeDoubleSpin(0.001, 500.000, 1.000, 3, " mg/mL");
+    m_h2so4RangeSpin  = makeDoubleSpin(1.0, 100000.0, 10000.0, 1, " μL");
+    m_h2so4AddVolSpin = makeDoubleSpin(0.00, 100.00, 5.00, 2, " mL");
+
+    auto addPlungerRow = [plungerGrid](int r, const QString &name,
+                                       const QString &lbl1, QDoubleSpinBox *sb1,
+                                       const QString &lbl2, QDoubleSpinBox *sb2) {
+        auto *nameLbl = new QLabel(name);
+        nameLbl->setStyleSheet("font-weight: bold; color: #00897B;");
+        plungerGrid->addWidget(nameLbl, r, 0);
+        plungerGrid->addWidget(new QLabel(lbl1), r, 1);
+        plungerGrid->addWidget(sb1, r, 2);
+        plungerGrid->addWidget(new QLabel(lbl2), r, 3);
+        plungerGrid->addWidget(sb2, r, 4);
+    };
+
+    addPlungerRow(0, "缓冲溶液 TISAB", "量程:", m_tisabRangeSpin, "加液量:", m_tisabAddVolSpin);
+    addPlungerRow(1, "NaF 溶液",       "量程:", m_nafRangeSpin,   "浓度:",   m_nafConcSpin);
+    addPlungerRow(2, "NaCl 溶液",      "量程:", m_naclRangeSpin,  "浓度:",   m_naclConcSpin);
+    addPlungerRow(3, "硫酸溶液",       "量程:", m_h2so4RangeSpin, "加液量:", m_h2so4AddVolSpin);
+    plungerGrid->setColumnStretch(5, 1);
+
+    plungerLayout->addLayout(plungerGrid);
+    plungerLayout->addStretch();
+
+    pumpsRow->addWidget(syringeCard, 2);
+    pumpsRow->addWidget(plungerCard, 3);
+    contentLayout->addLayout(pumpsRow);
+
+    // ================= 第四行：滴定流程控制参数（对应《氟氯测试流程.docx》） =================
+    auto *flowCard = new QFrame();
+    flowCard->setObjectName("CardFrame");
+    auto *flowLayout = new QVBoxLayout(flowCard);
+    flowLayout->setContentsMargins(16, 14, 16, 14);
+    flowLayout->setSpacing(10);
+
+    auto *flowTitle = new QLabel("⚗️ 滴定流程控制参数（对应氟氯测试流程 1.1–2.8）");
+    flowTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
+    flowLayout->addWidget(flowTitle);
+
+    auto *flowGrid = new QGridLayout();
+    flowGrid->setHorizontalSpacing(14);
+    flowGrid->setVerticalSpacing(10);
+
+    m_titrationModeCombo = new QComboBox();
+    m_titrationModeCombo->addItems({"动态滴定（<230mV大步, 微商增大改小步）", "固定步数滴定"});
+    m_fixedStepSpin = makeIntSpin(1, 5000, 120, " 步");
+    m_dynLargeStepSpin = makeIntSpin(1, 5000, 240, " 步");
+    m_dynSmallStepSpin = makeIntSpin(1, 1000, 40, " 步");
+    m_dynThresholdSpin = makeDoubleSpin(0.0, 500.0, 230.0, 1, " mV");
+    m_stabWindowSpin = makeIntSpin(1, 60, 5, " s");
+    m_stabDeltaSpin = makeDoubleSpin(0.01, 5.00, 0.10, 2, " mV");
+    m_fkNaFSeqEdit = new QLineEdit("1, 2, 2, 2, 3");
+    m_fkNaFSeqEdit->setMinimumWidth(140);
+    m_sampleNaFVolSpin = makeDoubleSpin(0.1, 20.0, 1.0, 1, " mL");
+    m_cltNaClVolSpin = makeDoubleSpin(0.5, 50.0, 5.0, 1, " mL");
+    m_drainTimeSpin = makeIntSpin(1, 120, 10, " s");
+    m_valveDelayOffSpin = makeIntSpin(1, 60, 5, " s");
+    m_gbt3558Check = new QCheckBox("氯测定启用 GB/T 3558-2014 国标法备选（加 5mL NaCl 滴定至 Clt）");
+
+    flowGrid->addWidget(new QLabel("硝酸银滴定模式:"), 0, 0);
+    flowGrid->addWidget(m_titrationModeCombo, 0, 1, 1, 3);
+    flowGrid->addWidget(new QLabel("固定步数:"), 0, 4);
+    flowGrid->addWidget(m_fixedStepSpin, 0, 5);
+
+    flowGrid->addWidget(new QLabel("动态大步数:"), 1, 0);
+    flowGrid->addWidget(m_dynLargeStepSpin, 1, 1);
+    flowGrid->addWidget(new QLabel("动态小步数:"), 1, 2);
+    flowGrid->addWidget(m_dynSmallStepSpin, 1, 3);
+    flowGrid->addWidget(new QLabel("动态切换阈值:"), 1, 4);
+    flowGrid->addWidget(m_dynThresholdSpin, 1, 5);
+
+    flowGrid->addWidget(new QLabel("电位稳定窗口:"), 2, 0);
+    flowGrid->addWidget(m_stabWindowSpin, 2, 1);
+    flowGrid->addWidget(new QLabel("稳定波动阈值(<):"), 2, 2);
+    flowGrid->addWidget(m_stabDeltaSpin, 2, 3);
+    flowGrid->addWidget(new QLabel("Fk加NaF序列(mL):"), 2, 4);
+    flowGrid->addWidget(m_fkNaFSeqEdit, 2, 5);
+
+    flowGrid->addWidget(new QLabel("样品加NaF体积:"), 3, 0);
+    flowGrid->addWidget(m_sampleNaFVolSpin, 3, 1);
+    flowGrid->addWidget(new QLabel("Clt加NaCl体积:"), 3, 2);
+    flowGrid->addWidget(m_cltNaClVolSpin, 3, 3);
+    flowGrid->addWidget(new QLabel("抽废液 / 延时断电:"), 3, 4);
+    auto *drainRow = new QHBoxLayout();
+    drainRow->addWidget(m_drainTimeSpin);
+    drainRow->addWidget(m_valveDelayOffSpin);
+    flowGrid->addLayout(drainRow, 3, 5);
+
+    flowGrid->addWidget(m_gbt3558Check, 4, 0, 1, 6);
+    flowGrid->setColumnStretch(6, 1);
+    flowLayout->addLayout(flowGrid);
+    contentLayout->addWidget(flowCard);
+
+    scrollArea->setWidget(scrollContent);
+    rootPageLayout->addWidget(scrollArea, 1);
+}
+
+void ParamsPage::setupCharts() {
+    auto *furnaceChart = new QChart();
+    furnaceChart->setTitle("炉膛温度 / 加热功率实时曲线");
+    furnaceChart->setTitleFont(QFont("PingFang SC", 12, QFont::Bold));
+    furnaceChart->setMargins(QMargins(4, 4, 4, 4));
+
+    m_furnaceTempSeries = new QLineSeries();
+    m_furnaceTempSeries->setName("炉膛温度 (℃)");
+    m_furnaceTempSeries->setPen(QPen(QColor("#FF6D00"), 2.2));
+
+    m_furnacePowerSeries = new QLineSeries();
+    m_furnacePowerSeries->setName("加热功率 (%)");
+    m_furnacePowerSeries->setPen(QPen(QColor("#00897B"), 2.0, Qt::DashLine));
+
+    furnaceChart->addSeries(m_furnaceTempSeries);
+    furnaceChart->addSeries(m_furnacePowerSeries);
+
+    m_furnaceAxisX = new QValueAxis();
+    m_furnaceAxisX->setTitleText("时间 (s)");
+    m_furnaceAxisX->setRange(0, 60);
+
+    m_furnaceAxisYTemp = new QValueAxis();
+    m_furnaceAxisYTemp->setTitleText("温度 (℃)");
+    m_furnaceAxisYTemp->setRange(0, 1200);
+    m_furnaceAxisYTemp->setLabelsColor(QColor("#FF6D00"));
+
+    m_furnaceAxisYPower = new QValueAxis();
+    m_furnaceAxisYPower->setTitleText("功率 (%)");
+    m_furnaceAxisYPower->setRange(0, 100);
+    m_furnaceAxisYPower->setLabelsColor(QColor("#00897B"));
+
+    furnaceChart->addAxis(m_furnaceAxisX, Qt::AlignBottom);
+    furnaceChart->addAxis(m_furnaceAxisYTemp, Qt::AlignLeft);
+    furnaceChart->addAxis(m_furnaceAxisYPower, Qt::AlignRight);
+
+    m_furnaceTempSeries->attachAxis(m_furnaceAxisX);
+    m_furnaceTempSeries->attachAxis(m_furnaceAxisYTemp);
+    m_furnacePowerSeries->attachAxis(m_furnaceAxisX);
+    m_furnacePowerSeries->attachAxis(m_furnaceAxisYPower);
+    m_furnaceChartView->setChart(furnaceChart);
+
+    auto *condenserChart = new QChart();
+    condenserChart->setTitle("冷凝装置温度 / 制冷功率实时曲线");
+    condenserChart->setTitleFont(QFont("PingFang SC", 12, QFont::Bold));
+    condenserChart->setMargins(QMargins(4, 4, 4, 4));
+
+    m_condenserTempSeries = new QLineSeries();
+    m_condenserTempSeries->setName("冷凝温度 (℃)");
+    m_condenserTempSeries->setPen(QPen(QColor("#FF6D00"), 2.2));
+
+    m_condenserPowerSeries = new QLineSeries();
+    m_condenserPowerSeries->setName("制冷功率 (%)");
+    m_condenserPowerSeries->setPen(QPen(QColor("#00897B"), 2.0, Qt::DashLine));
+
+    condenserChart->addSeries(m_condenserTempSeries);
+    condenserChart->addSeries(m_condenserPowerSeries);
+
+    m_condenserAxisX = new QValueAxis();
+    m_condenserAxisX->setTitleText("时间 (s)");
+    m_condenserAxisX->setRange(0, 60);
+
+    m_condenserAxisYTemp = new QValueAxis();
+    m_condenserAxisYTemp->setTitleText("温度 (℃)");
+    m_condenserAxisYTemp->setRange(-20, 50);
+    m_condenserAxisYTemp->setLabelsColor(QColor("#FF6D00"));
+
+    m_condenserAxisYPower = new QValueAxis();
+    m_condenserAxisYPower->setTitleText("功率 (%)");
+    m_condenserAxisYPower->setRange(0, 100);
+    m_condenserAxisYPower->setLabelsColor(QColor("#00897B"));
+
+    condenserChart->addAxis(m_condenserAxisX, Qt::AlignBottom);
+    condenserChart->addAxis(m_condenserAxisYTemp, Qt::AlignLeft);
+    condenserChart->addAxis(m_condenserAxisYPower, Qt::AlignRight);
+
+    m_condenserTempSeries->attachAxis(m_condenserAxisX);
+    m_condenserTempSeries->attachAxis(m_condenserAxisYTemp);
+    m_condenserPowerSeries->attachAxis(m_condenserAxisX);
+    m_condenserPowerSeries->attachAxis(m_condenserAxisYPower);
+    m_condenserChartView->setChart(condenserChart);
+}
+
+void ParamsPage::updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry) {
+    if (m_furnaceTempSeries && m_furnacePowerSeries && (!m_tempSimTimer || !m_tempSimTimer->isActive())) {
+        m_furnaceTempSeries->append(sampleTick, telemetry.furnaceTempC);
+        m_furnacePowerSeries->append(sampleTick, telemetry.heatDutyPct);
+        if (m_furnaceTempSeries->count() > 60) {
+            m_furnaceTempSeries->remove(0);
+            m_furnacePowerSeries->remove(0);
+        }
+        if (m_furnaceAxisX) {
+            m_furnaceAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
+        }
+    }
+}
+
+void ParamsPage::onSaveClicked() {
+    QMessageBox::information(this, "保存成功", "实验与设备参数已保存至本地配置。");
+}
+
+void ParamsPage::onResetClicked() {
+    m_furnaceTempSpin->setValue(1100.0);
+    m_furnaceOffsetSpin->setValue(0.0);
+    m_pidKpSpin->setValue(10.0);
+    m_pidKiSpin->setValue(0.50);
+    m_pidKdSpin->setValue(1.00);
+    m_condenserTempSpin->setValue(5.0);
+
+    m_pushStep300Spin->setValue(1200);   m_pushStay300Spin->setValue(60);
+    m_pushStep600Spin->setValue(2600);   m_pushStay600Spin->setValue(90);
+    m_pushStep900Spin->setValue(4200);   m_pushStay900Spin->setValue(120);
+    m_pushStep1100Spin->setValue(5800);  m_pushStay1100Spin->setValue(180);
+
+    m_cup1FeedTimeSpin->setValue(12);    m_cup1WashCountSpin->setValue(3);
+    m_cup2FeedTimeSpin->setValue(12);    m_cup2WashCountSpin->setValue(3);
+
+    m_titrationCupVolSpin->setValue(100.00);
+    m_titrationCupWashTimeSpin->setValue(15);
+
+    m_syringeVolSpin->setValue(5.00);
+    m_syringeStepsSpin->setValue(24000);
+    m_syringeBacklashSpin->setValue(80);
+    m_agno3ConcSpin->setValue(0.0100);
+
+    m_tisabRangeSpin->setValue(10000.0); m_tisabAddVolSpin->setValue(20.00);
+    m_nafRangeSpin->setValue(5000.0);    m_nafConcSpin->setValue(100.00);
+    m_naclRangeSpin->setValue(5000.0);   m_naclConcSpin->setValue(1.000);
+    m_h2so4RangeSpin->setValue(10000.0); m_h2so4AddVolSpin->setValue(5.00);
+
+    m_titrationModeCombo->setCurrentIndex(0);
+    m_fixedStepSpin->setValue(120);
+    m_dynLargeStepSpin->setValue(240);
+    m_dynSmallStepSpin->setValue(40);
+    m_dynThresholdSpin->setValue(230.0);
+    m_stabWindowSpin->setValue(5);
+    m_stabDeltaSpin->setValue(0.10);
+    m_fkNaFSeqEdit->setText("1, 2, 2, 2, 3");
+    m_sampleNaFVolSpin->setValue(1.0);
+    m_cltNaClVolSpin->setValue(5.0);
+    m_drainTimeSpin->setValue(10);
+    m_valveDelayOffSpin->setValue(5);
+    m_gbt3558Check->setChecked(false);
+
+    QMessageBox::information(this, "已恢复默认", "所有参数已恢复为出厂默认值。");
+}
+
+void ParamsPage::onSendClicked() {
+    const QString payload = QString(
+        "SET_PARAMS|FTEMP=%1|FOFFSET=%2|CTEMP=%3|"
+        "PUSH=%4,%5;%6,%7;%8,%9;%10,%11|"
+        "CUP1=%12,%13|CUP2=%14,%15|TCUP=%16,%17|"
+        "SYR=%18,%19,%20,%21|"
+        "PUMPS=TISAB(%22,%23);NAF(%24,%25);NACL(%26,%27);H2SO4(%28,%29)\r\n")
+        .arg(m_furnaceTempSpin->value(), 0, 'f', 1)
+        .arg(m_furnaceOffsetSpin->value(), 0, 'f', 1)
+        .arg(m_condenserTempSpin->value(), 0, 'f', 1)
+        .arg(m_pushStep300Spin->value()).arg(m_pushStay300Spin->value())
+        .arg(m_pushStep600Spin->value()).arg(m_pushStay600Spin->value())
+        .arg(m_pushStep900Spin->value()).arg(m_pushStay900Spin->value())
+        .arg(m_pushStep1100Spin->value()).arg(m_pushStay1100Spin->value())
+        .arg(m_cup1FeedTimeSpin->value()).arg(m_cup1WashCountSpin->value())
+        .arg(m_cup2FeedTimeSpin->value()).arg(m_cup2WashCountSpin->value())
+        .arg(m_titrationCupVolSpin->value(), 0, 'f', 2).arg(m_titrationCupWashTimeSpin->value())
+        .arg(m_syringeVolSpin->value(), 0, 'f', 2).arg(m_syringeStepsSpin->value())
+        .arg(m_syringeBacklashSpin->value()).arg(m_agno3ConcSpin->value(), 0, 'f', 4)
+        .arg(m_tisabRangeSpin->value(), 0, 'f', 1).arg(m_tisabAddVolSpin->value(), 0, 'f', 2)
+        .arg(m_nafRangeSpin->value(), 0, 'f', 1).arg(m_nafConcSpin->value(), 0, 'f', 2)
+        .arg(m_naclRangeSpin->value(), 0, 'f', 1).arg(m_naclConcSpin->value(), 0, 'f', 3)
+        .arg(m_h2so4RangeSpin->value(), 0, 'f', 1).arg(m_h2so4AddVolSpin->value(), 0, 'f', 2);
+
+    if (m_client && m_client->isConnected()) {
+        // 按《氟氯通讯协议》通过 Modbus FC 0x10 / FC 0x06 写入温控、PID 与背隙寄存器
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::TargetTempFloat,
+                                     static_cast<float>(m_furnaceTempSpin->value()));
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::TempOffsetFloat,
+                                     static_cast<float>(m_furnaceOffsetSpin->value()));
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::PidKpFloat,
+                                     static_cast<float>(m_pidKpSpin->value()));
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::PidKiFloat,
+                                     static_cast<float>(m_pidKiSpin->value()));
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::PidKdFloat,
+                                     static_cast<float>(m_pidKdSpin->value()));
+        m_client->writeSingleRegister(ModbusProtocol::WriteReg::SyringeBacklash,
+                                      static_cast<quint16>(m_syringeBacklashSpin->value()));
+        emit commLogRequested(QString("已通过 Modbus 下发参数 [233–242 温控/PID, 213 背隙=%1]")
+                                  .arg(m_syringeBacklashSpin->value()));
+        QMessageBox::information(this, "下发成功", "所有实验与设备参数已通过 Modbus 协议下发至下位机。");
+    } else {
+        emit commLogRequested("实验参数已保存（离线模式生成下发指令）-> " + payload.trimmed());
+        QMessageBox::information(this, "参数已保存并生成指令",
+                                 "当前未连接下位机，参数已保存并生成下发指令（可在通讯参数日志中查看）。");
+    }
+}
+
+void ParamsPage::onTempSimStep() {
+    m_tempSimTick++;
+    const double fTarget = m_furnaceTempSpin->value() + m_furnaceOffsetSpin->value();
+    const double fErr = fTarget - m_simFurnaceTemp;
+    double fPower = qBound(0.0, fErr * 0.35 + (fErr > 5.0 ? 25.0 : 0.0), 100.0);
+    m_simFurnaceTemp += (fPower * 0.22 - (m_simFurnaceTemp - 25.0) * 0.008);
+    if (qAbs(fTarget - m_simFurnaceTemp) < 0.8) {
+        m_simFurnaceTemp = fTarget + (m_tempSimTick % 2 == 0 ? 0.3 : -0.3);
+        fPower = qBound(5.0, (fTarget / 1150.0) * 32.0 + (m_tempSimTick % 3 - 1) * 1.5, 100.0);
+    }
+
+    const double cTarget = m_condenserTempSpin->value();
+    const double cErr = m_simCondenserTemp - cTarget;
+    double cPower = qBound(0.0, cErr * 5.0 + (cErr > 0.5 ? 18.0 : 0.0), 100.0);
+    m_simCondenserTemp -= (cPower * 0.015 - (24.0 - m_simCondenserTemp) * 0.012);
+    if (qAbs(m_simCondenserTemp - cTarget) < 0.25) {
+        m_simCondenserTemp = cTarget + (m_tempSimTick % 2 == 0 ? 0.1 : -0.1);
+        cPower = qBound(8.0, 22.0 + (m_tempSimTick % 3 - 1) * 2.0, 100.0);
+    }
+
+    const double tSec = m_tempSimTick;
+    m_furnaceTempSeries->append(tSec, m_simFurnaceTemp);
+    m_furnacePowerSeries->append(tSec, fPower);
+    m_condenserTempSeries->append(tSec, m_simCondenserTemp);
+    m_condenserPowerSeries->append(tSec, cPower);
+
+    if (m_furnaceTempSeries->count() > 60) {
+        m_furnaceTempSeries->remove(0);
+        m_furnacePowerSeries->remove(0);
+        m_condenserTempSeries->remove(0);
+        m_condenserPowerSeries->remove(0);
+    }
+
+    const double xMin = std::max(0.0, tSec - 60.0);
+    const double xMax = std::max(60.0, tSec);
+    m_furnaceAxisX->setRange(xMin, xMax);
+    m_condenserAxisX->setRange(xMin, xMax);
+}

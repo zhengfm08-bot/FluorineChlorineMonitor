@@ -1,0 +1,8 @@
+.DS_Store
+build/
+build_check/
+build_win/
+dist/
+*.zip
+*.user
+*.autosave

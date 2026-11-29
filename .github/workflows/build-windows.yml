@@ -1,0 +1,47 @@
+name: Build Windows Package
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6 (MSVC 2022 64-bit)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtcharts qtserialport'
+
+      - name: Configure CMake
+        shell: cmd
+        run: cmake -S . -B build_win -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release
+        shell: cmd
+        run: cmake --build build_win --config Release --parallel
+
+      - name: Collect Qt dependencies with windeployqt
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\FluorineChlorineMonitor" | Out-Null
+          Copy-Item "build_win\Release\FluorineChlorineMonitor.exe" "dist\FluorineChlorineMonitor\"
+          if (Test-Path "氟氯通讯协议.csv") { Copy-Item "氟氯通讯协议.csv" "dist\FluorineChlorineMonitor\" }
+          if (Test-Path "氟氯测试流程.docx") { Copy-Item "氟氯测试流程.docx" "dist\FluorineChlorineMonitor\" }
+          windeployqt --release --no-translations --compiler-runtime "dist\FluorineChlorineMonitor\FluorineChlorineMonitor.exe"
+          Compress-Archive -Path "dist\FluorineChlorineMonitor\*" -DestinationPath "FluorineChlorineMonitor_Win64.zip" -Force
+
+      - name: Upload Windows Portable Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FluorineChlorineMonitor_Win64
+          path: FluorineChlorineMonitor_Win64.zip
