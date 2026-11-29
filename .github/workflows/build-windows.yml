@@ -2,46 +2,57 @@ name: Build Windows Package
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build-win64:
+  build:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Qt 6 (MSVC 2022 64-bit)
+      # 1. 强制使用 Python 3.12，避开 windows-latest 默认 Python 3.15 导致的 aqtinstall 报错
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 2. 安装 Qt 6.8.3 LTS (MSVC 2022 64-bit) 与 Charts 模块
+      - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.7.3'
+          version: '6.8.3'
           host: 'windows'
           target: 'desktop'
           arch: 'win64_msvc2022_64'
-          modules: 'qtcharts qtserialport'
+          modules: 'qtcharts'
+          aqtversion: '==3.1.*'
 
+      # 3. CMake 配置（开启 /utf-8 防止 Windows MSVC 编译中文字符报错）
       - name: Configure CMake
-        shell: cmd
-        run: cmake -S . -B build_win -G "Visual Studio 17 2022" -A x64
-
-      - name: Build Release
-        shell: cmd
-        run: cmake --build build_win --config Release --parallel
-
-      - name: Collect Qt dependencies with windeployqt
-        shell: powershell
         run: |
-          New-Item -ItemType Directory -Force -Path "dist\FluorineChlorineMonitor" | Out-Null
-          Copy-Item "build_win\Release\FluorineChlorineMonitor.exe" "dist\FluorineChlorineMonitor\"
-          if (Test-Path "氟氯通讯协议.csv") { Copy-Item "氟氯通讯协议.csv" "dist\FluorineChlorineMonitor\" }
-          if (Test-Path "氟氯测试流程.docx") { Copy-Item "氟氯测试流程.docx" "dist\FluorineChlorineMonitor\" }
-          windeployqt --release --no-translations --compiler-runtime "dist\FluorineChlorineMonitor\FluorineChlorineMonitor.exe"
-          Compress-Archive -Path "dist\FluorineChlorineMonitor\*" -DestinationPath "FluorineChlorineMonitor_Win64.zip" -Force
+          cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CXX_FLAGS="/utf-8" -DCMAKE_C_FLAGS="/utf-8"
 
-      - name: Upload Windows Portable Package
+      # 4. 编译 Release 版本
+      - name: Build Release
+        run: |
+          cmake --build build --config Release
+
+      # 5. 收集 Qt 依赖库并打包为 ZIP
+      - name: Deploy and Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/FluorineChlorineMonitor
+          Copy-Item build/Release/FluorineChlorineMonitor.exe dist/FluorineChlorineMonitor/
+          windeployqt --release --no-translations dist/FluorineChlorineMonitor/FluorineChlorineMonitor.exe
+          Compress-Archive -Path dist/FluorineChlorineMonitor/* -DestinationPath FluorineChlorineMonitor_Win64.zip
+
+      # 6. 上传构建产物
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FluorineChlorineMonitor_Win64
           path: FluorineChlorineMonitor_Win64.zip
+
