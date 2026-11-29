@@ -25,7 +25,7 @@ jobs:
         with:
           arch: x64
 
-      # 3. 安装 Qt 6.8.3 LTS (MSVC 64-bit) 与 Charts 模块
+      # 3. 安装 Qt 6.8.3 LTS (MSVC 64-bit) 与 Charts、SerialPort 附加模块
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -33,7 +33,7 @@ jobs:
           host: 'windows'
           target: 'desktop'
           arch: 'win64_msvc2022_64'
-          modules: 'qtcharts'
+          modules: 'qtcharts qtserialport'
           aqtversion: '==3.1.*'
 
       # 4. 使用 Ninja + MSVC 配置并编译 Release 版本（开启 /utf-8 支持中文）
@@ -42,7 +42,7 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="/utf-8" -DCMAKE_C_FLAGS="/utf-8"
           cmake --build build --config Release
 
-      # 5. 收集 Qt 依赖库并打包为 ZIP（注意 Ninja 输出直接位于 build/ 目录，无 Release 子目录）
+      # 5. 收集 Qt 依赖库并打包为 ZIP
       - name: Deploy and Package
         shell: pwsh
         run: |
