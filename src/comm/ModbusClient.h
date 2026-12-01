@@ -18,18 +18,23 @@
 #include <QVector>
 
 /**
- * @brief 下位机只读保持寄存器（100–125）解析后的遥测数据结构
+ * @brief 下位机只读保持寄存器（100–127）解析后的遥测数据结构
  */
 struct ModbusTelemetry {
     quint16 heartbeat = 0;       ///< [Reg 100] 下位机运行心跳计数
     double fVoltageMv = 0.0;     ///< [Reg 101–102] 氟离子选择电极实时电压 (IEEE 754 float, mV)
     double clVoltageMv = 0.0;    ///< [Reg 103–104] 银/氯离子电极实时电压 (IEEE 754 float, mV)
-    quint16 signalWord = 0;      ///< [Reg 106] 综合状态/限位信号字（按位定义）
+    quint16 signalWord = 0;      ///< [Reg 106] 泵设备及水位运行信号字（按位定义）
     quint16 stirrerRpm = 0;      ///< [Reg 107] 搅拌电机当前转速 (rpm)
     quint16 syringeSteps = 0;    ///< [Reg 108] AgNO3 注射泵当前活塞位置（步数）
-    quint16 fixedVolDone = 0;    ///< [Reg 109] 超声定容完毕标志（0=未到达，非0=已定容）
+    quint16 fixedVolDone = 0;    ///< [Reg 109] 滴定池定容完毕标志（0=未完成/溢出，1=完成）
     double furnaceTempC = 0.0;   ///< [Reg 115–116] 当前校正后炉膛温度 (IEEE 754 float, ℃)
     quint16 heatDutyPct = 0;     ///< [Reg 117] 当前电炉加热占空比 (%)
+    quint16 motorPosWord = 0;    ///< [Reg 118] 电机位置信号字（按位定义）
+    double o2PressureKpa = 0.0;  ///< [Reg 120–121] 氧气压力传感器 (IEEE 754 float, kPa)
+    double condenserTempC = 0.0; ///< [Reg 122–123] 冷凝温度 (IEEE 754 float, ℃)
+    double o2FlowMlMin = 0.0;    ///< [Reg 124–125] 氧气流量 (IEEE 754 float, mL/min)
+    double carrierFlowMlMin = 0.0; ///< [Reg 126–127] 载气流量 (IEEE 754 float, mL/min)
 };
 
 /**

@@ -49,6 +49,17 @@ void TitrationWorkflow::startTask(TitrationTaskType taskType,
     m_calcClAgno3VolMl = 0.0;
     m_calcCltEndpoint = m_refCltEndpointMv;
 
+    m_adaptMaxStepVolMl = 0.10;
+    m_adaptMinStepVolMl = 0.005;
+    m_adaptLastStepVolMl = 0.10;
+    m_adaptBaseSlope = 5.0;
+    m_adaptBaseSlopeSamples.clear();
+    m_adaptInPeakZone = false;
+    m_adaptMaxSlope = 0.0;
+    m_adaptPeakVolMl = 0.0;
+    m_adaptStepsAfterPeak = 0;
+    m_adaptMixHoldRemainingMs = 0;
+
     // 离线模拟时的等当点体积（Clt 使用 5mL 标液约 2.5mL，样品约 1.45mL）
     if (m_taskType == TitrationTaskType::FkAndClt || m_taskType == TitrationTaskType::CltOnly) {
         m_simTrueEqVolMl = 2.50;
@@ -134,6 +145,18 @@ double TitrationWorkflow::simulatedChlorineVoltage(double agno3VolMl, double eqV
     return 115.0 + 265.0 / (1.0 + std::exp(-(agno3VolMl - eqVolMl) * 4.8));
 }
 
+int TitrationWorkflow::quantizeSyringeSteps(double targetVolMl,
+                                            double stepsPerMl,
+                                            int minSteps,
+                                            int maxSteps) {
+    // 最小步数不低于 12 步，且对齐 3 的倍数
+    const int effectiveMin = qMax(12, ((minSteps + 2) / 3) * 3);
+    const int effectiveMax = qMax(effectiveMin, (maxSteps / 3) * 3);
+    const int rawSteps = qRound(targetVolMl * qMax(1.0, stepsPerMl));
+    const int mul3Steps = qRound(rawSteps / 3.0) * 3;
+    return qBound(effectiveMin, mul3Steps, effectiveMax);
+}
+
 void TitrationWorkflow::fitTitrationEndpoint(const QList<QPointF> &volVoltagePts,
                                              double &outEndVolMl,
                                              double &outEndMv) {
@@ -145,7 +168,7 @@ void TitrationWorkflow::fitTitrationEndpoint(const QList<QPointF> &volVoltagePts
         return;
     }
 
-    // 计算一阶微商 dE/dV，找到最大突跃区间及邻近点进行抛物线顶点拟合
+    // 计算一阶微商 dE/dV，找到最大突跃区间，并在峰值附近用二阶导数过零点（d²E/dV²=0）定位终点
     int maxIdx = 1;
     double maxDeriv = -1.0;
     QList<double> derivs(volVoltagePts.size(), 0.0);
@@ -164,16 +187,25 @@ void TitrationWorkflow::fitTitrationEndpoint(const QList<QPointF> &volVoltagePts
     }
 
     outEndVolMl = midVols[maxIdx];
-    // 使用最大微商前后两点做三点抛物线插值精细定位终点体积
+    // 优先使用非均匀步长下的二阶导数过零点（从正变负）精细定位终点
     if (maxIdx > 1 && maxIdx + 1 < volVoltagePts.size()) {
-        const double dPrev = derivs[maxIdx - 1];
-        const double dCurr = derivs[maxIdx];
-        const double dNext = derivs[maxIdx + 1];
-        const double denom = 2.0 * (dPrev - 2.0 * dCurr + dNext);
-        if (std::abs(denom) > 1e-6) {
-            const double offset = (dPrev - dNext) / denom;
-            const double stepV = midVols[maxIdx + 1] - midVols[maxIdx];
-            outEndVolMl = midVols[maxIdx] + qBound(-0.5, offset, 0.5) * stepV;
+        const double d2Left = (derivs[maxIdx] - derivs[maxIdx - 1]) / qMax(1e-6, midVols[maxIdx] - midVols[maxIdx - 1]);
+        const double d2Right = (derivs[maxIdx + 1] - derivs[maxIdx]) / qMax(1e-6, midVols[maxIdx + 1] - midVols[maxIdx]);
+        if (d2Left > 0.0 && d2Right < 0.0 && (d2Left - d2Right) > 1e-9) {
+            const double vLeft = 0.5 * (midVols[maxIdx - 1] + midVols[maxIdx]);
+            const double vRight = 0.5 * (midVols[maxIdx] + midVols[maxIdx + 1]);
+            const double frac = d2Left / (d2Left - d2Right);
+            outEndVolMl = vLeft + frac * (vRight - vLeft);
+        } else {
+            const double dPrev = derivs[maxIdx - 1];
+            const double dCurr = derivs[maxIdx];
+            const double dNext = derivs[maxIdx + 1];
+            const double denom = 2.0 * (dPrev - 2.0 * dCurr + dNext);
+            if (std::abs(denom) > 1e-6) {
+                const double offset = (dPrev - dNext) / denom;
+                const double stepV = midVols[maxIdx + 1] - midVols[maxIdx];
+                outEndVolMl = midVols[maxIdx] + qBound(-0.5, offset, 0.5) * stepV;
+            }
         }
     }
 
@@ -284,16 +316,22 @@ void TitrationWorkflow::enterPhase(TitrationPhase nextPhase) {
         sendPlungerVolumeMl(ModbusProtocol::WriteReg::H2SO4PumpTurns, m_cfg.h2so4VolMl);
         break;
 
-    case TitrationPhase::ClTitrationLoop:
+    case TitrationPhase::ClTitrationLoop: {
         m_waitingStability = true;
+        QString modeName = "固定步数滴定";
+        if (m_cfg.titrationMode == TitrationMode::Dynamic) {
+            modeName = "传统动态滴定";
+        } else if (m_cfg.titrationMode == TitrationMode::AdaptivePotential) {
+            modeName = "自适应恒电位增量滴定";
+        }
         emit stepChanged(m_taskType == TitrationTaskType::SampleTitration ? "2.7" : "1.7",
-                         QString("开启氯/银电极，启动 AgNO3 注射泵（%1）")
-                             .arg(m_cfg.titrationMode == TitrationMode::Dynamic ? "动态滴定" : "固定步数滴定"),
+                         QString("开启氯/银电极，启动 AgNO3 注射泵（%1）").arg(modeName),
                          m_cupChannel);
         if (connected) {
             m_client->writeSingleRegister(ModbusProtocol::WriteReg::ElectrodeSwitch, 2);
         }
         break;
+    }
 
     case TitrationPhase::DrainToBuffer:
         emit stepChanged(m_taskType == TitrationTaskType::SampleTitration ? "2.8" : "1.8",
@@ -309,12 +347,18 @@ void TitrationWorkflow::enterPhase(TitrationPhase nextPhase) {
         emit stepChanged(m_taskType == TitrationTaskType::SampleTitration ? "2.8" : "1.8",
                          QString("开清洗泵边冲洗边抽废液（%1 s）").arg(m_cfg.washTimeSec),
                          m_cupChannel);
+        if (connected) {
+            m_client->setValveStateBit(ModbusProtocol::Reg209Bit::TitrationWashPump, true);
+        }
         break;
 
     case TitrationPhase::ValveDelayOff:
         emit stepChanged(m_taskType == TitrationTaskType::SampleTitration ? "2.8" : "1.8",
                          QString("停清洗泵，排液阀/真空泵延时 %1 s 断电").arg(m_cfg.valveDelayOffSec),
                          m_cupChannel);
+        if (connected) {
+            m_client->setValveStateBit(ModbusProtocol::Reg209Bit::TitrationWashPump, false);
+        }
         break;
 
     case TitrationPhase::Completed:
@@ -466,6 +510,12 @@ void TitrationWorkflow::onTick() {
         break;
 
     case TitrationPhase::ClTitrationLoop: {
+        // 消耗体积 > 2 mL 后增加 0.8 s 混匀等待，缓解高浓度 AgCl 沉淀包裹导致的响应滞后
+        if (m_adaptMixHoldRemainingMs > 0) {
+            m_adaptMixHoldRemainingMs = qMax<qint64>(0, m_adaptMixHoldRemainingMs - stepMs);
+            break;
+        }
+
         const double stepsPerMl = qMax(1.0, m_cfg.syringeTotalSteps / qMax(0.1, m_cfg.syringeTotalVolMl));
         const double currentVolMl = m_titrationStepsUsed / stepsPerMl;
         double mv = connected ? m_latestTelemetry.clVoltageMv
@@ -473,18 +523,104 @@ void TitrationWorkflow::onTick() {
 
         if (checkVoltageStable(mv, m_totalElapsedMs)) {
             double deriv = 0.0;
+            double dEAbs = 0.0;
             if (!m_clCurvePts.isEmpty()) {
                 const double dv = currentVolMl - m_clCurvePts.last().x();
                 const double de = mv - m_clCurvePts.last().y();
+                dEAbs = std::abs(de);
                 deriv = (dv > 1e-6) ? (de / dv) : 0.0;
             }
             m_clCurvePts.append(QPointF(currentVolMl, mv));
             m_clCurveDerivs.append(qMax(0.0, deriv));
             emit chlorinePointRecorded(currentVolMl, mv, qMax(0.0, deriv));
 
-            // 判定是否已越过终点突跃且体积充足（或达到注射泵上限）
-            const bool pastEndpoint = (mv > 350.0 && deriv < 45.0 && m_clCurvePts.size() >= 8);
-            const bool maxVolReached = (currentVolMl >= qMin(5.0, m_cfg.syringeTotalVolMl));
+            bool pastEndpoint = false;
+            int nextSteps = m_cfg.fixedStepCount;
+
+            if (m_cfg.titrationMode == TitrationMode::AdaptivePotential) {
+                const int maxAllowedSteps = qMax(12, m_cfg.syringeTotalSteps - m_titrationStepsUsed);
+                if (m_clCurvePts.size() == 1) {
+                    // 核心改进 3：第 0 步根据初始电位 E0 自动分档匹配 ΔV_max 与 ΔV_min
+                    if (mv < 80.0) {
+                        m_adaptMaxStepVolMl = 0.20;
+                        m_adaptMinStepVolMl = 0.010;
+                    } else if (mv < 150.0) {
+                        m_adaptMaxStepVolMl = 0.10;
+                        m_adaptMinStepVolMl = 0.005;
+                    } else if (mv < 200.0) {
+                        m_adaptMaxStepVolMl = 0.03;
+                        m_adaptMinStepVolMl = 0.002;
+                    } else {
+                        m_adaptMaxStepVolMl = 0.01;
+                        m_adaptMinStepVolMl = 0.001;
+                    }
+                    const int tierMaxSteps = quantizeSyringeSteps(m_adaptMaxStepVolMl, stepsPerMl,
+                                                                  m_cfg.adaptiveMinSteps, maxAllowedSteps);
+                    nextSteps = tierMaxSteps;
+                    m_adaptLastStepVolMl = nextSteps / stepsPerMl;
+                } else {
+                    const double slopeK = qMax(0.0, deriv);
+                    // 核心改进 2：1) 建立前 3~5 步平坦区初始基线斜率 S_base
+                    if (!m_adaptInPeakZone && m_adaptBaseSlopeSamples.size() < 5 && dEAbs <= 8.0) {
+                        m_adaptBaseSlopeSamples.append(slopeK);
+                        double sumS = 0.0;
+                        for (double s : m_adaptBaseSlopeSamples) sumS += s;
+                        m_adaptBaseSlope = qMax(2.0, sumS / m_adaptBaseSlopeSamples.size());
+                    }
+
+                    // 2) 突跃激活条件：相对倍率 > 3.5 * S_base 或绝对增量 ΔE_k > 8 mV
+                    if (!m_adaptInPeakZone) {
+                        const bool relTrig = (m_adaptBaseSlopeSamples.size() >= 3) && (slopeK > 3.5 * m_adaptBaseSlope);
+                        const bool absTrig = (dEAbs > 8.0);
+                        if (relTrig || absTrig) {
+                            m_adaptInPeakZone = true;
+                            if (m_adaptBaseSlopeSamples.isEmpty()) {
+                                m_adaptBaseSlope = 5.0;
+                            }
+                        }
+                    }
+
+                    // 3) 动态刷新历史最大斜率 S_max 与过峰步数
+                    if (m_adaptInPeakZone) {
+                        if (slopeK > m_adaptMaxSlope) {
+                            m_adaptMaxSlope = slopeK;
+                            m_adaptPeakVolMl = currentVolMl;
+                            m_adaptStepsAfterPeak = 0;
+                        } else {
+                            m_adaptStepsAfterPeak++;
+                        }
+                    }
+
+                    // 4) 过终点确认与停止条件（回落 < 0.5*S_max && S_max > 3.0*S_base && 过峰至少 3 步）
+                    pastEndpoint = m_adaptInPeakZone
+                                   && (slopeK < 0.5 * m_adaptMaxSlope)
+                                   && (m_adaptMaxSlope > 3.0 * m_adaptBaseSlope)
+                                   && (m_adaptStepsAfterPeak >= 3);
+
+                    // 核心改进 1：恒电位增量控制器 ΔV_{k+1} = ΔV_k * ΔE_target / max(ΔE_k, ΔE_floor)
+                    const double dEEff = qMax(dEAbs, m_cfg.adaptiveFloorDeltaMv);
+                    double nextVolMl = m_adaptLastStepVolMl * (m_cfg.adaptiveTargetDeltaMv / dEEff);
+                    nextVolMl = qBound(m_adaptMinStepVolMl, nextVolMl, m_adaptMaxStepVolMl);
+                    const int tierMaxSteps = quantizeSyringeSteps(m_adaptMaxStepVolMl, stepsPerMl,
+                                                                  m_cfg.adaptiveMinSteps, maxAllowedSteps);
+                    const int tierMinSteps = quantizeSyringeSteps(m_adaptMinStepVolMl, stepsPerMl,
+                                                                  m_cfg.adaptiveMinSteps, tierMaxSteps);
+                    nextSteps = quantizeSyringeSteps(nextVolMl, stepsPerMl, tierMinSteps, tierMaxSteps);
+                    m_adaptLastStepVolMl = nextSteps / stepsPerMl;
+                }
+            } else {
+                // 原有固定步数 & 传统动态滴定模式
+                pastEndpoint = (mv > 350.0 && deriv < 45.0 && m_clCurvePts.size() >= 8);
+                if (m_cfg.titrationMode == TitrationMode::Dynamic) {
+                    if (mv < m_cfg.dynamicThresholdMv && deriv < 40.0) {
+                        nextSteps = m_cfg.dynamicLargeSteps;
+                    } else {
+                        nextSteps = m_cfg.dynamicSmallSteps;
+                    }
+                }
+            }
+
+            const bool maxVolReached = (currentVolMl >= m_cfg.syringeTotalVolMl);
 
             if (pastEndpoint || maxVolReached) {
                 double endVolMl = currentVolMl;
@@ -509,17 +645,11 @@ void TitrationWorkflow::onTick() {
                 break;
             }
 
-            // 计算下一次滴定步数（固定步数 vs 动态滴定）
-            int nextSteps = m_cfg.fixedStepCount;
-            if (m_cfg.titrationMode == TitrationMode::Dynamic) {
-                if (mv < m_cfg.dynamicThresholdMv && deriv < 40.0) {
-                    nextSteps = m_cfg.dynamicLargeSteps;
-                } else {
-                    nextSteps = m_cfg.dynamicSmallSteps;
-                }
-            }
             m_titrationStepsUsed += nextSteps;
             resetStabilityWindow();
+            if (m_cfg.titrationMode == TitrationMode::AdaptivePotential && (m_titrationStepsUsed / stepsPerMl) > 2.0) {
+                m_adaptMixHoldRemainingMs = 800;
+            }
             if (connected) {
                 m_client->writeSingleRegister(ModbusProtocol::WriteReg::SyringePushSteps,
                                               static_cast<quint16>(nextSteps));

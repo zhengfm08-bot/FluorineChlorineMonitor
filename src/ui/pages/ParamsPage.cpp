@@ -80,13 +80,16 @@ ExperimentModels::TitrationConfig ParamsPage::titrationConfig() const {
     cfg.syringeTotalVolMl = syringeTotalVolMl();
     cfg.syringeTotalSteps = syringeTotalSteps();
 
-    cfg.titrationMode = (m_titrationModeCombo && m_titrationModeCombo->currentIndex() == 0)
-                            ? ExperimentModels::TitrationMode::Dynamic
-                            : ExperimentModels::TitrationMode::FixedSteps;
+    if (m_titrationModeCombo) {
+        cfg.titrationMode = static_cast<ExperimentModels::TitrationMode>(m_titrationModeCombo->currentData().toInt());
+    }
     cfg.fixedStepCount = m_fixedStepSpin ? m_fixedStepSpin->value() : 120;
     cfg.dynamicLargeSteps = m_dynLargeStepSpin ? m_dynLargeStepSpin->value() : 240;
     cfg.dynamicSmallSteps = m_dynSmallStepSpin ? m_dynSmallStepSpin->value() : 40;
     cfg.dynamicThresholdMv = m_dynThresholdSpin ? m_dynThresholdSpin->value() : 230.0;
+    cfg.adaptiveTargetDeltaMv = m_adaptTargetDeltaSpin ? m_adaptTargetDeltaSpin->value() : 5.0;
+    cfg.adaptiveFloorDeltaMv = m_adaptFloorDeltaSpin ? m_adaptFloorDeltaSpin->value() : 0.5;
+    cfg.adaptiveMinSteps = 12;
     cfg.stabilityWindowSec = m_stabWindowSpin ? m_stabWindowSpin->value() : 5;
     cfg.stabilityMaxDeltaMv = m_stabDeltaSpin ? m_stabDeltaSpin->value() : 0.1;
 
@@ -429,11 +432,18 @@ void ParamsPage::setupUi() {
     flowGrid->setVerticalSpacing(10);
 
     m_titrationModeCombo = new QComboBox();
-    m_titrationModeCombo->addItems({"动态滴定（<230mV大步, 微商增大改小步）", "固定步数滴定"});
+    m_titrationModeCombo->addItem("动态滴定（<230mV大步, 微商增大改小步）",
+                                  static_cast<int>(ExperimentModels::TitrationMode::Dynamic));
+    m_titrationModeCombo->addItem("自适应动态滴定（E0分档+恒电位增量+相对峰值）",
+                                  static_cast<int>(ExperimentModels::TitrationMode::AdaptivePotential));
+    m_titrationModeCombo->addItem("固定步数滴定",
+                                  static_cast<int>(ExperimentModels::TitrationMode::FixedSteps));
     m_fixedStepSpin = makeIntSpin(1, 5000, 120, " 步");
     m_dynLargeStepSpin = makeIntSpin(1, 5000, 240, " 步");
     m_dynSmallStepSpin = makeIntSpin(1, 1000, 40, " 步");
     m_dynThresholdSpin = makeDoubleSpin(0.0, 500.0, 230.0, 1, " mV");
+    m_adaptTargetDeltaSpin = makeDoubleSpin(1.0, 20.0, 5.0, 1, " mV");
+    m_adaptFloorDeltaSpin = makeDoubleSpin(0.1, 5.0, 0.5, 2, " mV");
     m_stabWindowSpin = makeIntSpin(1, 60, 5, " s");
     m_stabDeltaSpin = makeDoubleSpin(0.01, 5.00, 0.10, 2, " mV");
     m_fkNaFSeqEdit = new QLineEdit("1, 2, 2, 2, 3");
@@ -456,24 +466,32 @@ void ParamsPage::setupUi() {
     flowGrid->addWidget(new QLabel("动态切换阈值:"), 1, 4);
     flowGrid->addWidget(m_dynThresholdSpin, 1, 5);
 
-    flowGrid->addWidget(new QLabel("电位稳定窗口:"), 2, 0);
-    flowGrid->addWidget(m_stabWindowSpin, 2, 1);
-    flowGrid->addWidget(new QLabel("稳定波动阈值(<):"), 2, 2);
-    flowGrid->addWidget(m_stabDeltaSpin, 2, 3);
-    flowGrid->addWidget(new QLabel("Fk加NaF序列(mL):"), 2, 4);
-    flowGrid->addWidget(m_fkNaFSeqEdit, 2, 5);
+    flowGrid->addWidget(new QLabel("自适应目标跳变(ΔE):"), 2, 0);
+    flowGrid->addWidget(m_adaptTargetDeltaSpin, 2, 1);
+    flowGrid->addWidget(new QLabel("自适应防除零下限:"), 2, 2);
+    flowGrid->addWidget(m_adaptFloorDeltaSpin, 2, 3);
+    auto *adaptNoteLbl = new QLabel("步数自动取 3 的倍数 (≥12步)");
+    adaptNoteLbl->setStyleSheet("color: #00897B; font-size: 12px;");
+    flowGrid->addWidget(adaptNoteLbl, 2, 4, 1, 2);
 
-    flowGrid->addWidget(new QLabel("样品加NaF体积:"), 3, 0);
-    flowGrid->addWidget(m_sampleNaFVolSpin, 3, 1);
-    flowGrid->addWidget(new QLabel("Clt加NaCl体积:"), 3, 2);
-    flowGrid->addWidget(m_cltNaClVolSpin, 3, 3);
-    flowGrid->addWidget(new QLabel("抽废液 / 延时断电:"), 3, 4);
+    flowGrid->addWidget(new QLabel("电位稳定窗口:"), 3, 0);
+    flowGrid->addWidget(m_stabWindowSpin, 3, 1);
+    flowGrid->addWidget(new QLabel("稳定波动阈值(<):"), 3, 2);
+    flowGrid->addWidget(m_stabDeltaSpin, 3, 3);
+    flowGrid->addWidget(new QLabel("Fk加NaF序列(mL):"), 3, 4);
+    flowGrid->addWidget(m_fkNaFSeqEdit, 3, 5);
+
+    flowGrid->addWidget(new QLabel("样品加NaF体积:"), 4, 0);
+    flowGrid->addWidget(m_sampleNaFVolSpin, 4, 1);
+    flowGrid->addWidget(new QLabel("Clt加NaCl体积:"), 4, 2);
+    flowGrid->addWidget(m_cltNaClVolSpin, 4, 3);
+    flowGrid->addWidget(new QLabel("抽废液 / 延时断电:"), 4, 4);
     auto *drainRow = new QHBoxLayout();
     drainRow->addWidget(m_drainTimeSpin);
     drainRow->addWidget(m_valveDelayOffSpin);
-    flowGrid->addLayout(drainRow, 3, 5);
+    flowGrid->addLayout(drainRow, 4, 5);
 
-    flowGrid->addWidget(m_gbt3558Check, 4, 0, 1, 6);
+    flowGrid->addWidget(m_gbt3558Check, 5, 0, 1, 6);
     flowGrid->setColumnStretch(6, 1);
     flowLayout->addLayout(flowGrid);
     contentLayout->addWidget(flowCard);
@@ -565,15 +583,26 @@ void ParamsPage::setupCharts() {
 }
 
 void ParamsPage::updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry) {
-    if (m_furnaceTempSeries && m_furnacePowerSeries && (!m_tempSimTimer || !m_tempSimTimer->isActive())) {
-        m_furnaceTempSeries->append(sampleTick, telemetry.furnaceTempC);
-        m_furnacePowerSeries->append(sampleTick, telemetry.heatDutyPct);
-        if (m_furnaceTempSeries->count() > 60) {
-            m_furnaceTempSeries->remove(0);
-            m_furnacePowerSeries->remove(0);
+    if (!m_tempSimTimer || !m_tempSimTimer->isActive()) {
+        if (m_furnaceTempSeries && m_furnacePowerSeries) {
+            m_furnaceTempSeries->append(sampleTick, telemetry.furnaceTempC);
+            m_furnacePowerSeries->append(sampleTick, telemetry.heatDutyPct);
+            if (m_furnaceTempSeries->count() > 60) {
+                m_furnaceTempSeries->remove(0);
+                m_furnacePowerSeries->remove(0);
+            }
+            if (m_furnaceAxisX) {
+                m_furnaceAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
+            }
         }
-        if (m_furnaceAxisX) {
-            m_furnaceAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
+        if (m_condenserTempSeries) {
+            m_condenserTempSeries->append(sampleTick, telemetry.condenserTempC);
+            if (m_condenserTempSeries->count() > 60) {
+                m_condenserTempSeries->remove(0);
+            }
+            if (m_condenserAxisX) {
+                m_condenserAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
+            }
         }
     }
 }
@@ -616,6 +645,8 @@ void ParamsPage::onResetClicked() {
     m_dynLargeStepSpin->setValue(240);
     m_dynSmallStepSpin->setValue(40);
     m_dynThresholdSpin->setValue(230.0);
+    m_adaptTargetDeltaSpin->setValue(5.0);
+    m_adaptFloorDeltaSpin->setValue(0.5);
     m_stabWindowSpin->setValue(5);
     m_stabDeltaSpin->setValue(0.10);
     m_fkNaFSeqEdit->setText("1, 2, 2, 2, 3");
@@ -653,7 +684,7 @@ void ParamsPage::onSendClicked() {
         .arg(m_h2so4RangeSpin->value(), 0, 'f', 1).arg(m_h2so4AddVolSpin->value(), 0, 'f', 2);
 
     if (m_client && m_client->isConnected()) {
-        // 按《氟氯通讯协议》通过 Modbus FC 0x10 / FC 0x06 写入温控、PID 与背隙寄存器
+        // 按新版通信协议通过 Modbus FC 0x10 / FC 0x06 写入温控、PID、冷凝温度与背隙寄存器
         m_client->writeFloatRegister(ModbusProtocol::WriteReg::TargetTempFloat,
                                      static_cast<float>(m_furnaceTempSpin->value()));
         m_client->writeFloatRegister(ModbusProtocol::WriteReg::TempOffsetFloat,
@@ -664,9 +695,12 @@ void ParamsPage::onSendClicked() {
                                      static_cast<float>(m_pidKiSpin->value()));
         m_client->writeFloatRegister(ModbusProtocol::WriteReg::PidKdFloat,
                                      static_cast<float>(m_pidKdSpin->value()));
+        m_client->writeFloatRegister(ModbusProtocol::WriteReg::CondenserTempSetFloat,
+                                     static_cast<float>(m_condenserTempSpin->value()));
         m_client->writeSingleRegister(ModbusProtocol::WriteReg::SyringeBacklash,
                                       static_cast<quint16>(m_syringeBacklashSpin->value()));
-        emit commLogRequested(QString("已通过 Modbus 下发参数 [233–242 温控/PID, 213 背隙=%1]")
+        emit commLogRequested(QString("已通过 Modbus 下发参数 [233–242 温控/PID, 247 冷凝温度=%1℃, 213 背隙=%2]")
+                                  .arg(m_condenserTempSpin->value(), 0, 'f', 1)
                                   .arg(m_syringeBacklashSpin->value()));
         QMessageBox::information(this, "下发成功", "所有实验与设备参数已通过 Modbus 协议下发至下位机。");
     } else {

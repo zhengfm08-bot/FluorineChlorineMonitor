@@ -80,10 +80,16 @@ public:
     const QList<QPointF>& clCurvePoints() const { return m_clCurvePts; }
     const QList<double>& clCurveDerivs() const { return m_clCurveDerivs; }
 
-    /// 根据滴定曲线 (V_mL, E_mV) 拟合终点附近的微商峰值，确认终点体积与终点电压
+    /// 根据滴定曲线 (V_mL, E_mV) 拟合终点附近的微商峰值 / 二阶导数过零点，确认终点体积与终点电压
     static void fitTitrationEndpoint(const QList<QPointF> &volVoltagePts,
                                      double &outEndVolMl,
                                      double &outEndMv);
+
+    /// 将目标体积 (mL) 换算为注射泵步数：强制对齐 3 的倍数，且不少于 minSteps（默认 12 步）
+    static int quantizeSyringeSteps(double targetVolMl,
+                                    double stepsPerMl,
+                                    int minSteps = 12,
+                                    int maxSteps = 24000);
 
 public slots:
     /// 接收来自下位机的实时遥测数据（实机模式时用于稳定判定与定容完成检测）
@@ -162,4 +168,16 @@ private:
     double m_calcClAirDried = 0.0;
     double m_calcClAgno3VolMl = 0.0;
     double m_calcCltEndpoint = 245.2;
+
+    // 自适应动态滴定（AdaptivePotential）状态变量
+    double m_adaptMaxStepVolMl = 0.10;       ///< 由 E0 自动分档确定的最大步长 ΔV_max (mL)
+    double m_adaptMinStepVolMl = 0.005;      ///< 由 E0 自动分档确定的最小分辨率 ΔV_min (mL)
+    double m_adaptLastStepVolMl = 0.10;      ///< 上一步实际推进体积 ΔV_k (mL)
+    double m_adaptBaseSlope = 5.0;           ///< 平坦区初始基线斜率 S_base (mV/mL)
+    QList<double> m_adaptBaseSlopeSamples;   ///< 前 3~5 步平坦区斜率样本
+    bool m_adaptInPeakZone = false;          ///< 是否已进入突跃峰顶搜索状态
+    double m_adaptMaxSlope = 0.0;            ///< 历史最大斜率 S_max (mV/mL)
+    double m_adaptPeakVolMl = 0.0;           ///< S_max 对应的累计体积 V_peak (mL)
+    int m_adaptStepsAfterPeak = 0;           ///< 出现 S_max 之后已完整滴加的步数
+    qint64 m_adaptMixHoldRemainingMs = 0;    ///< 消耗 >2mL 后的额外混匀等待毫秒数
 };

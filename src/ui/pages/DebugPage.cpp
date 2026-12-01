@@ -1,918 +1,1238 @@
 /**
  * @file DebugPage.cpp
- * @brief 【硬件调试】页面实现：对接《氟氯通讯协议.csv》只写保持寄存器 200–232 及 106/209 位定义
+ * @brief 【硬件调试】页面实现：基于原理图直接显示遥测状态与点击交互控制
  */
 
 #include "DebugPage.h"
 
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDoubleSpinBox>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QList>
 #include <QPushButton>
-#include <QScrollArea>
-#include <QSpinBox>
+#include <QSplitter>
 #include <QVBoxLayout>
-#include <functional>
+
+namespace {
+
+struct ValveMeta {
+    QString nodeId;
+    QString tag;
+    QString fullName;
+    quint16 bitMask;
+    bool isThreeWay;
+    QPointF pos;
+};
+
+const QList<ValveMeta> &hydroValveMetas() {
+    static const QList<ValveMeta> list = {
+        {"TEC1_CP1", "CP1",   "冷凝循环泵 CP1 [209.b9]",          ModbusProtocol::Reg209Bit::CondenserCircPump, false, QPointF(112, 175)},
+        {"PV1",      "PV1",   "气密性夹管阀1 PV1 [209.b3]",       ModbusProtocol::Reg209Bit::PinchValve1,       false, QPointF(305, 165)},
+        {"SV1",      "SV1",   "氧气总阀 SV1 [209.b0]",            ModbusProtocol::Reg209Bit::O2MainValve,       false, QPointF(965, 530)},
+        {"SV3",      "SV3",   "2号集液杯推送阀 SV3 [209.b2]",     ModbusProtocol::Reg209Bit::Cup2PushValve,     false, QPointF(485, 445)},
+        {"SV2",      "SV2",   "1号集液杯推送阀 SV2 [209.b1]",     ModbusProtocol::Reg209Bit::Cup1PushValve,     false, QPointF(485, 505)},
+        {"TWV2",     "TWV2",  "收集切换阀 TWV2 [209.b11]",        ModbusProtocol::Reg209Bit::ThreeWayCupCollect,true,  QPointF(300, 415)},
+        {"TWV3",     "TWV3",  "推送切换阀 TWV3 [209.b12]",        ModbusProtocol::Reg209Bit::ThreeWayCupPush,   true,  QPointF(78, 575)},
+        {"TWV1",     "TWV1",  "清洗切换阀 TWV1 [209.b10]",        ModbusProtocol::Reg209Bit::ThreeWayCupWash,   true,  QPointF(260, 622)},
+        {"DP1",      "DP1",   "集液杯清洗泵 DP1 [209.b7]",        ModbusProtocol::Reg209Bit::CupWashPump,       false, QPointF(260, 658)}
+    };
+    return list;
+}
+
+const QList<ValveMeta> &titraValveMetas() {
+    static const QList<ValveMeta> list = {
+        {"PV2", "PV2", "滴定池排废阀 PV2 [209.b4]",     ModbusProtocol::Reg209Bit::DrainValve,        false, QPointF(512, 505)},
+        {"VP1", "VP1", "真空泵(抽气) VP1 [209.b6]",     ModbusProtocol::Reg209Bit::VacuumPump,        false, QPointF(690, 565)},
+        {"PV3", "PV3", "缓冲瓶排气阀 PV3 [209.b5]",     ModbusProtocol::Reg209Bit::BufferVentValve,   false, QPointF(745, 535)},
+        {"DP2", "DP2", "滴定池清洗泵 DP2 [209.b8]",     ModbusProtocol::Reg209Bit::TitrationWashPump, false, QPointF(765, 445)}
+    };
+    return list;
+}
+
+struct MotorMeta {
+    QString nodeId;
+    QString tag;
+    QString fullName;
+    quint16 fwdReg;
+    quint16 revReg;
+    quint16 spdReg;
+    int spdMin;
+    int spdMax;
+    int spdDefault;
+    QString stopCmd;
+    quint16 initBit118;
+    quint16 inpBit118;
+    bool isLidMotor;
+};
+
+const QList<MotorMeta> &motorMetas() {
+    static const QList<MotorMeta> list = {
+        {"STM3", "STM3 X轴",   "X轴步进电机 [222/223/228]", ModbusProtocol::WriteReg::XAxisFwdSteps,  ModbusProtocol::WriteReg::XAxisRevSteps,  ModbusProtocol::WriteReg::XYZAxisSpeed,   100, 2000, 500, "AXIS_X_STOP",  ModbusProtocol::Reg118Bit::XAxisInit,  ModbusProtocol::Reg118Bit::XAxisInPos,  false},
+        {"STM4", "STM4 Y轴",   "Y轴步进电机 [224/225/228]", ModbusProtocol::WriteReg::YAxisFwdSteps,  ModbusProtocol::WriteReg::YAxisRevSteps,  ModbusProtocol::WriteReg::XYZAxisSpeed,   100, 2000, 500, "AXIS_Y_STOP",  ModbusProtocol::Reg118Bit::YAxisInit,  ModbusProtocol::Reg118Bit::YAxisInPos,  false},
+        {"STM5", "STM5 Z轴",   "Z轴步进电机 [226/227/228]", ModbusProtocol::WriteReg::ZAxisFwdSteps,  ModbusProtocol::WriteReg::ZAxisRevSteps,  ModbusProtocol::WriteReg::XYZAxisSpeed,   100, 2000, 500, "AXIS_Z_STOP",  ModbusProtocol::Reg118Bit::ZAxisInit,  ModbusProtocol::Reg118Bit::ZAxisInPos,  false},
+        {"STM2", "STM2 开盖",  "开盖电机 [217/218/219]",    ModbusProtocol::WriteReg::LidMotorFwdSteps,ModbusProtocol::WriteReg::LidMotorRevSteps,ModbusProtocol::WriteReg::LidPusherSpeed, 300, 600,  450, "INJECTOR_STOP",ModbusProtocol::Reg118Bit::LidInit,    ModbusProtocol::Reg118Bit::LidInPos,    true},
+        {"STM1", "STM1 送样",  "送样推杆 [220/221/219]",    ModbusProtocol::WriteReg::PusherFwdSteps, ModbusProtocol::WriteReg::PusherRevSteps, ModbusProtocol::WriteReg::LidPusherSpeed, 300, 600,  450, "PUSHER_STOP",  ModbusProtocol::Reg118Bit::PusherInit, ModbusProtocol::Reg118Bit::PusherInPos, false},
+        {"PP1",  "PP1 推水泵", "推水蠕动泵 [214/215/216]",  ModbusProtocol::WriteReg::WaterPumpFwdSteps,ModbusProtocol::WriteReg::WaterPumpRevSteps,ModbusProtocol::WriteReg::WaterPumpSpeed,300, 600,  400, "",             0,                                  0,                                   false}
+    };
+    return list;
+}
+
+struct PlungerMeta {
+    QString nodeId;
+    QString tag;
+    QString fullName;
+    quint16 regAddr;
+    quint16 initBit106;
+    quint16 runBit106;
+};
+
+const QList<PlungerMeta> &plungerMetas() {
+    static const QList<PlungerMeta> list = {
+        {"PLP4", "PLP4 NaCl",  "NaCl 溶液柱塞泵 [Reg 203]",      ModbusProtocol::WriteReg::NaClPumpTurns,   ModbusProtocol::Reg106Bit::NaClPumpInit,   ModbusProtocol::Reg106Bit::NaFPumpRun},
+        {"PLP1", "PLP1 TISAB", "TISAB 缓冲液柱塞泵 [Reg 200]",   ModbusProtocol::WriteReg::BufferPumpTurns, ModbusProtocol::Reg106Bit::BufferPumpInit, ModbusProtocol::Reg106Bit::BufferPumpRun},
+        {"PLP3", "PLP3 H2SO4", "H2SO4 溶液柱塞泵 [Reg 201]",     ModbusProtocol::WriteReg::H2SO4PumpTurns,  ModbusProtocol::Reg106Bit::H2SO4PumpInit,  ModbusProtocol::Reg106Bit::AgNO3SyringeRun},
+        {"PLP2", "PLP2 NaF",   "NaF 溶液柱塞泵 [Reg 202]",       ModbusProtocol::WriteReg::NaFPumpTurns,    ModbusProtocol::Reg106Bit::NaFPumpInit,    ModbusProtocol::Reg106Bit::H2SO4PumpRun}
+    };
+    return list;
+}
+
+} // namespace
 
 DebugPage::DebugPage(ModbusClient *client, QWidget *parent)
     : QWidget(parent), m_client(client) {
     setupUi();
+    populateHydroNodes();
+    populateTitrationNodes();
 }
 
 void DebugPage::setupUi() {
-    auto *rootPageLayout = new QVBoxLayout(this);
-    rootPageLayout->setContentsMargins(16, 16, 16, 16);
-    rootPageLayout->setSpacing(12);
+    auto *rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(14, 14, 14, 14);
+    rootLayout->setSpacing(10);
 
-    // --- 顶部操作栏 ---
+    // =========================================================================
+    // 1. 顶部工具栏：模块切换、寄存器状态徽章、缩放控制与全局操作
+    // =========================================================================
     auto *topBar = new QFrame();
     topBar->setObjectName("CardFrame");
     auto *topLayout = new QHBoxLayout(topBar);
-    topLayout->setContentsMargins(16, 10, 16, 10);
-    topLayout->setSpacing(12);
+    topLayout->setContentsMargins(14, 8, 14, 8);
+    topLayout->setSpacing(10);
 
-    auto *pageTitle = new QLabel("🔧 硬件单步调试（水解模块 & 滴定模块）");
+    auto *pageTitle = new QLabel("🔧 原理图交互式硬件调试");
     pageTitle->setStyleSheet("font-size: 15px; font-weight: bold; color: #37474F;");
 
-    auto *refreshSigBtn = new QPushButton("🔄 刷新传感器与限位信号");
-    refreshSigBtn->setObjectName("SecondaryBtn");
+    m_hydroTabBtn = new QPushButton("🌊 水解模块原理图");
+    m_titraTabBtn = new QPushButton("⚗️ 滴定模块原理图");
+    m_hydroTabBtn->setCheckable(true);
+    m_titraTabBtn->setCheckable(true);
+    m_hydroTabBtn->setChecked(true);
 
+    const QString tabBtnStyle =
+        "QPushButton { background: #FFFFFF; color: #546E7A; border: 1.5px solid #CFD8DC; "
+        "border-radius: 6px; padding: 5px 14px; font-size: 13px; font-weight: bold; }"
+        "QPushButton:hover { border-color: #FF6D00; color: #FF6D00; }"
+        "QPushButton:checked { background: #FF6D00; color: #FFFFFF; border-color: #FF6D00; }";
+    m_hydroTabBtn->setStyleSheet(tabBtnStyle);
+    m_titraTabBtn->setStyleSheet(tabBtnStyle);
+
+    auto *tabGroup = new QButtonGroup(this);
+    tabGroup->setExclusive(true);
+    tabGroup->addButton(m_hydroTabBtn, 0);
+    tabGroup->addButton(m_titraTabBtn, 1);
+
+    auto makeBadge = [](const QString &txt) {
+        auto *lbl = new QLabel(txt);
+        lbl->setStyleSheet("background-color: #ECEFF1; color: #455A64; border: 1px solid #CFD8DC; "
+                           "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
+        return lbl;
+    };
+    m_reg106Label = makeBadge("106: 0x0000");
+    m_reg118Label = makeBadge("118: 0x0000");
+    m_reg209Label = makeBadge("209: 0x0000");
+
+    auto *fitBtn     = new QPushButton("适合窗口");
+    auto *zoomInBtn  = new QPushButton("放大 +");
+    auto *zoomOutBtn = new QPushButton("缩小 -");
+    fitBtn->setObjectName("SmallSecondaryBtn");
+    zoomInBtn->setObjectName("SmallSecondaryBtn");
+    zoomOutBtn->setObjectName("SmallSecondaryBtn");
+
+    auto *refreshSigBtn = new QPushButton("🔄 刷新信号");
+    refreshSigBtn->setObjectName("SmallSecondaryBtn");
     auto *stopAllBtn = new QPushButton("⏹ 全部停止 / 复位");
     stopAllBtn->setObjectName("DangerBtn");
+    stopAllBtn->setStyleSheet("padding: 5px 12px; font-size: 12px;");
 
     topLayout->addWidget(pageTitle);
+    topLayout->addSpacing(6);
+    topLayout->addWidget(m_hydroTabBtn);
+    topLayout->addWidget(m_titraTabBtn);
     topLayout->addStretch();
+    topLayout->addWidget(m_reg106Label);
+    topLayout->addWidget(m_reg118Label);
+    topLayout->addWidget(m_reg209Label);
+    topLayout->addSpacing(6);
+    topLayout->addWidget(fitBtn);
+    topLayout->addWidget(zoomInBtn);
+    topLayout->addWidget(zoomOutBtn);
+    topLayout->addSpacing(4);
     topLayout->addWidget(refreshSigBtn);
     topLayout->addWidget(stopAllBtn);
-    rootPageLayout->addWidget(topBar);
-
-    // --- 可滚动主区 ---
-    auto *scrollArea = new QScrollArea();
-    scrollArea->setObjectName("TransparentScroll");
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-
-    auto *scrollContent = new QWidget();
-    scrollContent->setObjectName("TransparentScroll");
-    auto *contentLayout = new QVBoxLayout(scrollContent);
-    contentLayout->setContentsMargins(0, 0, 6, 0);
-    contentLayout->setSpacing(14);
-
-    auto makeSmallBtn = [](const QString &text, const QString &objName = "SecondaryBtn") {
-        auto *btn = new QPushButton(text);
-        btn->setObjectName(objName == "PrimaryBtn" ? "SmallPrimaryBtn" : "SmallSecondaryBtn");
-        return btn;
-    };
-
-    auto setSignalBadge = [](QLabel *lbl, const QString &text, bool active, bool isWarn = false) {
-        lbl->setText(text);
-        if (active) {
-            if (isWarn) {
-                lbl->setStyleSheet("background-color: #FFF3E0; color: #E65100; border: 1px solid #FFB74D; "
-                                   "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
-            } else {
-                lbl->setStyleSheet("background-color: #E8F5E9; color: #2E7D32; border: 1px solid #81C784; "
-                                   "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
-            }
-        } else {
-            lbl->setStyleSheet("background-color: #ECEFF1; color: #546E7A; border: 1px solid #CFD8DC; "
-                               "border-radius: 9px; padding: 2px 8px; font-size: 11px;");
-        }
-    };
-
-    QList<std::function<void()>> resetCallbacks;
+    rootLayout->addWidget(topBar);
 
     // =========================================================================
-    // 第一部分：水解模块
+    // 2. 中部主区：左侧交互式原理图 + 右侧选中器件控制检查器
     // =========================================================================
-    auto *hydroHeader = new QLabel("🌊 水解模块调试");
-    hydroHeader->setStyleSheet("font-size: 15px; font-weight: bold; color: #FF6D00; padding-left: 2px;");
-    contentLayout->addWidget(hydroHeader);
+    auto *midRow = new QHBoxLayout();
+    midRow->setSpacing(12);
 
-    auto *hydroRow1 = new QHBoxLayout();
-    hydroRow1->setSpacing(14);
+    auto *canvasCard = new QFrame();
+    canvasCard->setObjectName("CardFrame");
+    auto *canvasLayout = new QVBoxLayout(canvasCard);
+    canvasLayout->setContentsMargins(6, 6, 6, 6);
 
-    // --- 1. 三轴进样器（X/Y/Z轴：Reg 222–228）+ 夹爪 ---
-    auto *xyzCard = new QFrame();
-    xyzCard->setObjectName("CardFrame");
-    auto *xyzLayout = new QVBoxLayout(xyzCard);
-    xyzLayout->setContentsMargins(14, 12, 14, 12);
-    xyzLayout->setSpacing(10);
+    m_canvasStack = new QStackedWidget();
+    m_hydroView = new SchematicView(":/schematics/hydro_module.png", this);
+    m_titraView = new SchematicView(":/schematics/titration_module.png", this);
+    m_canvasStack->addWidget(m_hydroView);
+    m_canvasStack->addWidget(m_titraView);
+    canvasLayout->addWidget(m_canvasStack);
 
-    auto *xyzHeader = new QHBoxLayout();
-    auto *xyzTitle = new QLabel("🤖 三轴进样器与夹爪 (Reg 222–228)");
-    xyzTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    auto *xyzStepsSpin = new QSpinBox();
-    xyzStepsSpin->setRange(1, 65535);
-    xyzStepsSpin->setValue(1000);
-    xyzStepsSpin->setSuffix(" 步");
-    xyzStepsSpin->setFixedWidth(95);
-    auto *xyzSpeedSpin = new QSpinBox();
-    xyzSpeedSpin->setRange(100, 2000);
-    xyzSpeedSpin->setValue(500);
-    xyzSpeedSpin->setFixedWidth(80);
-    auto *xyzSpeedBtn = makeSmallBtn("设速度");
-    connect(xyzSpeedBtn, &QPushButton::clicked, [this, xyzSpeedSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::XYZAxisSpeed,
-                       static_cast<quint16>(xyzSpeedSpin->value()),
-                       QString("设置 X/Y/Z 轴电机速度为 %1").arg(xyzSpeedSpin->value()));
+    // 右侧控制检查器卡片
+    auto *inspCard = new QFrame();
+    inspCard->setObjectName("CardFrame");
+    inspCard->setFixedWidth(310);
+    auto *inspLayout = new QVBoxLayout(inspCard);
+    inspLayout->setContentsMargins(14, 14, 14, 14);
+    inspLayout->setSpacing(10);
+
+    m_inspTitleLabel = new QLabel("原理图器件操作面板");
+    m_inspTitleLabel->setStyleSheet("font-size: 15px; font-weight: bold; color: #FF6D00;");
+    m_inspTitleLabel->setWordWrap(true);
+
+    m_inspSubLabel = new QLabel("请点击左侧原理图中的任意器件");
+    m_inspSubLabel->setStyleSheet("font-size: 12px; color: #607D8B;");
+    m_inspSubLabel->setWordWrap(true);
+
+    inspLayout->addWidget(m_inspTitleLabel);
+    inspLayout->addWidget(m_inspSubLabel);
+
+    auto *divider = new QFrame();
+    divider->setFrameShape(QFrame::HLine);
+    divider->setStyleSheet("color: #ECEFF1;");
+    inspLayout->addWidget(divider);
+
+    m_inspStack = new QStackedWidget();
+    setupInspectorPages();
+    inspLayout->addWidget(m_inspStack, 1);
+
+    midRow->addWidget(canvasCard, 1);
+    midRow->addWidget(inspCard);
+    rootLayout->addLayout(midRow, 1);
+
+    // =========================================================================
+    // 3. 底部紧凑型调试日志区
+    // =========================================================================
+    auto *logCard = new QFrame();
+    logCard->setObjectName("CardFrame");
+    auto *logLayout = new QVBoxLayout(logCard);
+    logLayout->setContentsMargins(12, 8, 12, 8);
+    logLayout->setSpacing(4);
+
+    auto *logHeader = new QHBoxLayout();
+    auto *logTitle = new QLabel("📜 硬件调试指令与信号反馈日志");
+    logTitle->setStyleSheet("font-size: 12px; font-weight: bold; color: #37474F;");
+    auto *clearLogBtn = new QPushButton("清空日志");
+    clearLogBtn->setObjectName("SmallSecondaryBtn");
+    logHeader->addWidget(logTitle);
+    logHeader->addStretch();
+    logHeader->addWidget(clearLogBtn);
+    logLayout->addLayout(logHeader);
+
+    m_debugLogEdit = new QPlainTextEdit();
+    m_debugLogEdit->setReadOnly(true);
+    m_debugLogEdit->setFixedHeight(88);
+    m_debugLogEdit->setStyleSheet("background-color: #FAFBFC; border: 1px solid #E4E7ED; border-radius: 5px; "
+                                  "font-family: Menlo, Monaco, monospace; font-size: 11px; color: #37474F;");
+    logLayout->addWidget(m_debugLogEdit);
+    connect(clearLogBtn, &QPushButton::clicked, m_debugLogEdit, &QPlainTextEdit::clear);
+    rootLayout->addWidget(logCard);
+
+    // =========================================================================
+    // 4. 信号连接
+    // =========================================================================
+    connect(m_hydroTabBtn, &QPushButton::clicked, [this]() {
+        m_canvasStack->setCurrentIndex(0);
+        m_hydroView->fitSchematic();
     });
-    xyzHeader->addWidget(xyzTitle);
-    xyzHeader->addStretch();
-    xyzHeader->addWidget(new QLabel("步数:"));
-    xyzHeader->addWidget(xyzStepsSpin);
-    xyzHeader->addWidget(new QLabel("速度:"));
-    xyzHeader->addWidget(xyzSpeedSpin);
-    xyzHeader->addWidget(xyzSpeedBtn);
-    xyzLayout->addLayout(xyzHeader);
+    connect(m_titraTabBtn, &QPushButton::clicked, [this]() {
+        m_canvasStack->setCurrentIndex(1);
+        m_titraView->fitSchematic();
+    });
+    connect(fitBtn, &QPushButton::clicked, [this]() {
+        if (m_canvasStack->currentIndex() == 0) m_hydroView->fitSchematic();
+        else m_titraView->fitSchematic();
+    });
+    connect(zoomInBtn, &QPushButton::clicked, [this]() {
+        if (m_canvasStack->currentIndex() == 0) m_hydroView->zoomInView();
+        else m_titraView->zoomInView();
+    });
+    connect(zoomOutBtn, &QPushButton::clicked, [this]() {
+        if (m_canvasStack->currentIndex() == 0) m_hydroView->zoomOutView();
+        else m_titraView->zoomOutView();
+    });
 
-    auto *xyzGrid = new QGridLayout();
-    xyzGrid->setHorizontalSpacing(8);
-    xyzGrid->setVerticalSpacing(8);
+    connect(m_hydroView, &SchematicView::nodeClicked, [this](const QString &id) {
+        onSchematicNodeClicked("hydro", id);
+    });
+    connect(m_titraView, &SchematicView::nodeClicked, [this](const QString &id) {
+        onSchematicNodeClicked("titra", id);
+    });
 
-    struct AxisDef { QString label; QString code; quint16 fwdReg; quint16 revReg; };
-    const QList<AxisDef> axes = {
-        {"X 轴", "AXIS_X", ModbusProtocol::WriteReg::XAxisFwdSteps, ModbusProtocol::WriteReg::XAxisRevSteps},
-        {"Y 轴", "AXIS_Y", ModbusProtocol::WriteReg::YAxisFwdSteps, ModbusProtocol::WriteReg::YAxisRevSteps},
-        {"Z 轴", "AXIS_Z", ModbusProtocol::WriteReg::ZAxisFwdSteps, ModbusProtocol::WriteReg::ZAxisRevSteps}
-    };
-    for (int i = 0; i < axes.size(); ++i) {
-        auto *axLbl = new QLabel(axes[i].label);
-        axLbl->setStyleSheet("font-weight: bold; color: #2C3E50;");
-        auto *fwdBtn = makeSmallBtn("▶ 正转", "PrimaryBtn");
-        auto *bwdBtn = makeSmallBtn("◀ 反转");
-        auto *stopBtn = makeSmallBtn("⏹ 停止");
-        auto *orgSig = new QLabel();
-        auto *fwdSig = new QLabel();
-        setSignalBadge(orgSig, "原点限位: 触发", true);
-        setSignalBadge(fwdSig, "前进限位: 未触发", false);
+    connect(refreshSigBtn, &QPushButton::clicked, [this]() {
+        if (m_client && m_client->isConnected()) {
+            m_client->pollHoldingRegisters();
+            appendLog("[Modbus] 已触发保持寄存器 100–127 立即刷新");
+        } else {
+            sendDebugCommand("QUERY_ALL_SIGNALS", "刷新所有限位开关、传感器与柱塞泵复位信号");
+        }
+    });
 
-        xyzGrid->addWidget(axLbl, i, 0);
-        xyzGrid->addWidget(fwdBtn, i, 1);
-        xyzGrid->addWidget(bwdBtn, i, 2);
-        xyzGrid->addWidget(stopBtn, i, 3);
-        xyzGrid->addWidget(orgSig, i, 4);
-        xyzGrid->addWidget(fwdSig, i, 5);
+    connect(stopAllBtn, &QPushButton::clicked, [this]() {
+        m_simValveState209 = 0;
+        if (m_client && m_client->isConnected()) {
+            m_client->clearAllValveStates();
+            m_client->writeSingleRegister(ModbusProtocol::WriteReg::SyringeCmd, 4);
+            m_client->writeSingleRegister(ModbusProtocol::WriteReg::HeatingEnable, 0);
+            m_client->writeSingleRegister(ModbusProtocol::WriteReg::StartFixedVol, 0);
+        }
+        // 刷新全部阀态节点为关闭
+        for (const auto &v : hydroValveMetas()) refreshValveNodeDisplay(v.nodeId, v.bitMask);
+        for (const auto &v : titraValveMetas()) refreshValveNodeDisplay(v.nodeId, v.bitMask);
+        m_reg209Label->setText("209: 0x0000");
+        sendDebugCommand("EMERGENCY_STOP_AND_RESET", "已关闭 209 全部阀态、暂停注射泵、停止定容与升温");
+    });
+}
 
-        const QString code = axes[i].code;
-        const QString name = axes[i].label;
-        const quint16 fwdReg = axes[i].fwdReg;
-        const quint16 revReg = axes[i].revReg;
-        connect(fwdBtn, &QPushButton::clicked, [this, fwdReg, name, xyzStepsSpin, orgSig, fwdSig, setSignalBadge]() {
-            setSignalBadge(orgSig, "原点限位: 未触发", false);
-            setSignalBadge(fwdSig, "前进限位: 触发", true, true);
-            writeModbusReg(fwdReg, static_cast<quint16>(xyzStepsSpin->value()),
-                           QString("三轴进样器 %1 正转 %2 步").arg(name).arg(xyzStepsSpin->value()));
-        });
-        connect(bwdBtn, &QPushButton::clicked, [this, revReg, name, xyzStepsSpin, orgSig, fwdSig, setSignalBadge]() {
-            setSignalBadge(orgSig, "原点限位: 触发", true);
-            setSignalBadge(fwdSig, "前进限位: 未触发", false);
-            writeModbusReg(revReg, static_cast<quint16>(xyzStepsSpin->value()),
-                           QString("三轴进样器 %1 反转 %2 步").arg(name).arg(xyzStepsSpin->value()));
-        });
-        connect(stopBtn, &QPushButton::clicked, [this, code, name]() {
-            sendDebugCommand(code + "_STOP", QString("三轴进样器 %1 停止").arg(name));
-        });
-        resetCallbacks.append([orgSig, fwdSig, setSignalBadge]() {
-            setSignalBadge(orgSig, "原点限位: 触发", true);
-            setSignalBadge(fwdSig, "前进限位: 未触发", false);
-        });
+void DebugPage::populateHydroNodes() {
+    // 1. 开关阀与循环/清洗泵（单击直接在原理图上切换）
+    for (const auto &v : hydroValveMetas()) {
+        m_hydroView->addNode(v.nodeId, v.tag, v.fullName + "\n单击直接切换状态", v.pos, true);
+        refreshValveNodeDisplay(v.nodeId, v.bitMask);
     }
-    xyzGrid->setColumnStretch(6, 1);
-    xyzLayout->addLayout(xyzGrid);
 
-    auto *gripperRow = new QHBoxLayout();
-    gripperRow->setSpacing(10);
-    auto *gripTitle = new QLabel("🦾 夹爪控制:");
-    gripTitle->setStyleSheet("font-weight: bold; color: #2C3E50;");
-    auto *gripOpenBtn = makeSmallBtn("🔓 开", "PrimaryBtn");
-    auto *gripCloseBtn = makeSmallBtn("🔒 合");
-    auto *gripState = new QLabel();
-    setSignalBadge(gripState, "状态: 已打开", true);
-    connect(gripOpenBtn, &QPushButton::clicked, [this, gripState, setSignalBadge]() {
-        setSignalBadge(gripState, "状态: 已打开", true);
+    // 2. 制冷器 TEC1 与 冷凝温度 PT100-1、水位 LS5
+    m_hydroView->addNode("TEC1", "TEC1", "制冷器温度设置 [Reg 247–248]\n单击设置目标温度", QPointF(112, 132));
+    m_hydroView->updateNode("TEC1", "设温度", SchematicNodeState::Off);
+
+    m_hydroView->addNode("PT100_1", "PT100-1", "冷凝温度传感器 [Reg 122–123]", QPointF(140, 232));
+    m_hydroView->updateNode("PT100_1", "-- ℃", SchematicNodeState::Info);
+
+    m_hydroView->addNode("LS5", "LS5", "冷凝模块通道水位 [Reg 106.b7]", QPointF(165, 270));
+    m_hydroView->updateNode("LS5", "无水", SchematicNodeState::Off);
+
+    // 3. 高温炉热电偶 FT1（含手动温控 Reg 230–232）
+    m_hydroView->addNode("FT1", "FT1 炉温", "高温炉温度 [Reg 115–116] & 手动温控 [230–232]\n单击调试占空比与升温", QPointF(540, 128));
+    m_hydroView->updateNode("FT1", "-- ℃", SchematicNodeState::Info);
+
+    // 4. 三轴进样器 STM3/4/5、夹爪 GRP1、开盖 STM2、送样 STM1
+    m_hydroView->addNode("STM3", "STM3 X轴", "X轴电机 [222/223/228] | 限位 [118.b4/b5]", QPointF(965, 50));
+    m_hydroView->updateNode("STM3", "待机", SchematicNodeState::Off);
+
+    m_hydroView->addNode("STM4", "STM4 Y轴", "Y轴电机 [224/225/228] | 限位 [118.b6/b7]", QPointF(965, 82));
+    m_hydroView->updateNode("STM4", "待机", SchematicNodeState::Off);
+
+    m_hydroView->addNode("STM5", "STM5 Z轴", "Z轴电机 [226/227/228] | 限位 [118.b8/b9]", QPointF(955, 138));
+    m_hydroView->updateNode("STM5", "待机", SchematicNodeState::Off);
+
+    m_hydroView->addNode("GRP1", "GRP1 夹爪", "机械夹爪（单击切换开/合）", QPointF(875, 120), true);
+    m_hydroView->updateNode("GRP1", "已打开", SchematicNodeState::On);
+
+    m_hydroView->addNode("STM2", "STM2 开盖", "开盖电机 [217/218/219] | 限位 [118.b2/b3]", QPointF(775, 200));
+    m_hydroView->updateNode("STM2", "待机", SchematicNodeState::Off);
+
+    m_hydroView->addNode("STM1", "STM1 送样", "送样推杆 [220/221/219] | 限位 [118.b0/b1]", QPointF(945, 190));
+    m_hydroView->updateNode("STM1", "待机", SchematicNodeState::Off);
+
+    // 5. 水蒸气通道水位 LS3、推水蠕动泵 PP1
+    m_hydroView->addNode("LS3", "LS3", "水蒸气通道水位 [Reg 106.b5]", QPointF(695, 265));
+    m_hydroView->updateNode("LS3", "无水", SchematicNodeState::Off);
+
+    m_hydroView->addNode("PP1", "PP1 推水", "推水蠕动泵 [214/215/216]\n单击调节步数与速度", QPointF(695, 305));
+    m_hydroView->updateNode("PP1", "待机", SchematicNodeState::Off);
+
+    // 6. 气路流量计 MFM1/2、比例阀 FPV1/2、氧气压力 PT1
+    m_hydroView->addNode("MFM2", "MFM2 载气", "载气流量计 [Reg 126–127]", QPointF(885, 272));
+    m_hydroView->updateNode("MFM2", "-- mL/m", SchematicNodeState::Info);
+
+    m_hydroView->addNode("FPV2", "FPV2", "载气比例阀设置 [Reg 245–246]\n单击设置载气流量", QPointF(885, 318));
+    m_hydroView->updateNode("FPV2", "设流量", SchematicNodeState::Off);
+
+    m_hydroView->addNode("MFM1", "MFM1 氧气", "氧气流量计 [Reg 124–125]", QPointF(995, 272));
+    m_hydroView->updateNode("MFM1", "-- mL/m", SchematicNodeState::Info);
+
+    m_hydroView->addNode("FPV1", "FPV1", "氧气比例阀设置 [Reg 243–244]\n单击设置氧气流量", QPointF(995, 318));
+    m_hydroView->updateNode("FPV1", "设流量", SchematicNodeState::Off);
+
+    m_hydroView->addNode("PT1", "PT1 氧压", "氧气压力传感器 [Reg 120–121]", QPointF(1022, 502));
+    m_hydroView->updateNode("PT1", "-- kPa", SchematicNodeState::Info);
+
+    // 7. 水解通道水位 LS4
+    m_hydroView->addNode("LS4", "LS4", "水解模块通道水位 [Reg 106.b6]", QPointF(262, 692));
+    m_hydroView->updateNode("LS4", "无水", SchematicNodeState::Off);
+}
+
+void DebugPage::populateTitrationNodes() {
+    // 1. 开关阀与清洗/真空泵
+    for (const auto &v : titraValveMetas()) {
+        m_titraView->addNode(v.nodeId, v.tag, v.fullName + "\n单击直接切换状态", v.pos, true);
+        refreshValveNodeDisplay(v.nodeId, v.bitMask);
+    }
+
+    // 2. 四路试剂柱塞泵 PLP1–PLP4 与 AgNO3 注射泵 SP1（交错排布避免重叠）
+    m_titraView->addNode("PLP4", "PLP4", "NaCl 柱塞泵 [Reg 203 | 106.b3]",  QPointF(84, 480));
+    m_titraView->updateNode("PLP4", "未复位", SchematicNodeState::Off);
+
+    m_titraView->addNode("PLP1", "PLP1", "TISAB 柱塞泵 [Reg 200 | 106.b0]", QPointF(142, 430));
+    m_titraView->updateNode("PLP1", "未复位", SchematicNodeState::Off);
+
+    m_titraView->addNode("PLP3", "PLP3", "H2SO4 柱塞泵 [Reg 201 | 106.b2]", QPointF(198, 480));
+    m_titraView->updateNode("PLP3", "未复位", SchematicNodeState::Off);
+
+    m_titraView->addNode("SP1",  "SP1",  "AgNO3 注射泵 [210–212 | 108]",     QPointF(252, 430));
+    m_titraView->updateNode("SP1",  "0 步",   SchematicNodeState::Off);
+
+    m_titraView->addNode("PLP2", "PLP2", "NaF 柱塞泵 [Reg 202 | 106.b1]",   QPointF(308, 480));
+    m_titraView->updateNode("PLP2", "未复位", SchematicNodeState::Off);
+
+    // 3. 电极组、定容超声 LS1、定容蠕动泵 PP2、搅拌电机 BLDC1、水位 LS2
+    m_titraView->addNode("ELECTRODE", "F / Cl 电极", "电极切换 [Reg 208] | F/Cl 电压 [101/103]\n单击切换电极", QPointF(492, 212));
+    m_titraView->updateNode("ELECTRODE", "断开", SchematicNodeState::Off);
+
+    m_titraView->addNode("LS1", "LS1 定容", "定容超声波 [Reg 109] & 定容启停 [207]", QPointF(585, 240));
+    m_titraView->updateNode("LS1", "未定容", SchematicNodeState::Off);
+
+    m_titraView->addNode("BLDC1", "BLDC1 搅拌", "搅拌电机 [Reg 205 | 107]", QPointF(545, 458));
+    m_titraView->updateNode("BLDC1", "0 rpm", SchematicNodeState::Off);
+
+    m_titraView->addNode("PP2", "PP2 定容泵", "定容蠕动泵速度 [Reg 204] & 启停 [207]", QPointF(945, 325));
+    m_titraView->updateNode("PP2", "定容控制", SchematicNodeState::Off);
+
+    m_titraView->addNode("LS2", "LS2", "滴定模块通道水位 [Reg 106.b4]", QPointF(995, 575));
+    m_titraView->updateNode("LS2", "无水", SchematicNodeState::Off);
+}
+
+void DebugPage::setupInspectorPages() {
+    auto makeBtn = [](const QString &txt, const QString &obj = "SmallSecondaryBtn") {
+        auto *b = new QPushButton(txt);
+        b->setObjectName(obj);
+        return b;
+    };
+
+    // Page 0: 默认引导页
+    auto *p0 = new QWidget();
+    auto *l0 = new QVBoxLayout(p0);
+    l0->setContentsMargins(0, 8, 0, 0);
+    auto *guide = new QLabel(
+        "💡 <b>操作说明</b><br><br>"
+        "1. <b>开关阀 / 泵 / 夹爪</b>：<br>"
+        "   直接在原理图上<b>单击</b>即可快速切换开关或 1/2 号杯。<br><br>"
+        "2. <b>电机 / 柱塞泵 / 比例阀 / 温控</b>：<br>"
+        "   单击原理图上的对应器件，在此面板调节步数、速度、圈数、流量或温度并下发。<br><br>"
+        "3. <b>视图缩放</b>：<br>"
+        "   支持鼠标滚轮缩放、左键拖拽平移。<br><br>"
+        "4. <b>实时遥测</b>：<br>"
+        "   所有传感器读数、限位状态和水位信号均直接刷新在原理图对应位置。"
+    );
+    guide->setWordWrap(true);
+    guide->setStyleSheet("font-size: 12px; color: #546E7A; line-height: 1.5;");
+    l0->addWidget(guide);
+    l0->addStretch();
+    m_inspStack->addWidget(p0); // 0
+
+    // Page 1: 开关阀 / 泵 (Reg 209)
+    auto *p1 = new QWidget();
+    auto *l1 = new QVBoxLayout(p1);
+    l1->setContentsMargins(0, 4, 0, 0);
+    l1->setSpacing(10);
+    m_valveInfoLabel = new QLabel("当前状态: 关闭");
+    m_valveInfoLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #37474F;");
+    auto *vBtnRow = new QHBoxLayout();
+    m_valveOpenBtn  = makeBtn("开启 / 切2号杯", "SmallPrimaryBtn");
+    m_valveCloseBtn = makeBtn("关闭 / 切1号杯");
+    vBtnRow->addWidget(m_valveOpenBtn);
+    vBtnRow->addWidget(m_valveCloseBtn);
+    connect(m_valveOpenBtn, &QPushButton::clicked, [this]() {
+        for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+            if (v.nodeId == m_activeValveNodeId) {
+                writeModbusValveBit(v.bitMask, true, v.fullName + " -> 开启");
+                refreshValveNodeDisplay(v.nodeId, v.bitMask);
+                break;
+            }
+        }
+    });
+    connect(m_valveCloseBtn, &QPushButton::clicked, [this]() {
+        for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+            if (v.nodeId == m_activeValveNodeId) {
+                writeModbusValveBit(v.bitMask, false, v.fullName + " -> 关闭");
+                refreshValveNodeDisplay(v.nodeId, v.bitMask);
+                break;
+            }
+        }
+    });
+    l1->addWidget(m_valveInfoLabel);
+    l1->addLayout(vBtnRow);
+    l1->addStretch();
+    m_inspStack->addWidget(p1); // 1
+
+    // Page 2: 步进电机 / 推水蠕动泵 (STM1-5, PP1)
+    auto *p2 = new QWidget();
+    auto *l2 = new QVBoxLayout(p2);
+    l2->setContentsMargins(0, 4, 0, 0);
+    l2->setSpacing(10);
+    m_motorStatusLabel = new QLabel("限位状态: 待机");
+    m_motorStatusLabel->setWordWrap(true);
+    m_motorStatusLabel->setStyleSheet("font-size: 12px; color: #37474F; background: #F5F7FA; padding: 8px; border-radius: 6px;");
+
+    auto *mGrid = new QGridLayout();
+    m_motorStepsSpin = new QSpinBox();
+    m_motorStepsSpin->setRange(1, 65535);
+    m_motorStepsSpin->setValue(1000);
+    m_motorStepsSpin->setSuffix(" 步");
+    m_motorSpeedSpin = new QSpinBox();
+    m_motorSpeedSpin->setRange(100, 2000);
+    m_motorSpeedSpin->setValue(500);
+    auto *mSpdBtn = makeBtn("设速度");
+    mGrid->addWidget(new QLabel("步数:"), 0, 0);
+    mGrid->addWidget(m_motorStepsSpin, 0, 1, 1, 2);
+    mGrid->addWidget(new QLabel("速度:"), 1, 0);
+    mGrid->addWidget(m_motorSpeedSpin, 1, 1);
+    mGrid->addWidget(mSpdBtn, 1, 2);
+
+    auto *mBtnRow = new QHBoxLayout();
+    auto *mFwdBtn  = makeBtn("▶ 正转", "SmallPrimaryBtn");
+    auto *mRevBtn  = makeBtn("◀ 反转");
+    auto *mStopBtn = makeBtn("⏹ 停止");
+    mBtnRow->addWidget(mFwdBtn);
+    mBtnRow->addWidget(mRevBtn);
+    mBtnRow->addWidget(mStopBtn);
+
+    connect(mSpdBtn, &QPushButton::clicked, [this]() {
+        for (const auto &m : motorMetas()) {
+            if (m.nodeId == m_activeMotorNodeId) {
+                writeModbusReg(m.spdReg, static_cast<quint16>(m_motorSpeedSpin->value()),
+                               QString("%1 速度设为 %2").arg(m.tag).arg(m_motorSpeedSpin->value()));
+                break;
+            }
+        }
+    });
+    connect(mFwdBtn, &QPushButton::clicked, [this]() {
+        for (const auto &m : motorMetas()) {
+            if (m.nodeId == m_activeMotorNodeId) {
+                writeModbusReg(m.fwdReg, static_cast<quint16>(m_motorStepsSpin->value()),
+                               QString("%1 正转 %2 步").arg(m.tag).arg(m_motorStepsSpin->value()));
+                break;
+            }
+        }
+    });
+    connect(mRevBtn, &QPushButton::clicked, [this]() {
+        for (const auto &m : motorMetas()) {
+            if (m.nodeId == m_activeMotorNodeId) {
+                writeModbusReg(m.revReg, static_cast<quint16>(m_motorStepsSpin->value()),
+                               QString("%1 反转 %2 步").arg(m.tag).arg(m_motorStepsSpin->value()));
+                break;
+            }
+        }
+    });
+    connect(mStopBtn, &QPushButton::clicked, [this]() {
+        for (const auto &m : motorMetas()) {
+            if (m.nodeId == m_activeMotorNodeId) {
+                if (!m.stopCmd.isEmpty()) sendDebugCommand(m.stopCmd, m.tag + " 停止");
+                else appendLog("[提示] " + m.tag + " 无独立停止指令");
+                break;
+            }
+        }
+    });
+
+    l2->addWidget(m_motorStatusLabel);
+    l2->addLayout(mGrid);
+    l2->addLayout(mBtnRow);
+    l2->addStretch();
+    m_inspStack->addWidget(p2); // 2
+
+    // Page 3: 夹爪 (GRP1)
+    auto *p3 = new QWidget();
+    auto *l3 = new QVBoxLayout(p3);
+    l3->setContentsMargins(0, 4, 0, 0);
+    l3->setSpacing(10);
+    auto *gRow = new QHBoxLayout();
+    auto *gOpenBtn  = makeBtn("🔓 打开夹爪", "SmallPrimaryBtn");
+    auto *gCloseBtn = makeBtn("🔒 闭合夹爪");
+    gRow->addWidget(gOpenBtn);
+    gRow->addWidget(gCloseBtn);
+    connect(gOpenBtn, &QPushButton::clicked, [this]() {
+        m_simGripperOpen = true;
+        m_hydroView->updateNode("GRP1", "已打开", SchematicNodeState::On);
         sendDebugCommand("GRIPPER_OPEN", "夹爪打开");
     });
-    connect(gripCloseBtn, &QPushButton::clicked, [this, gripState, setSignalBadge]() {
-        setSignalBadge(gripState, "状态: 已夹紧", true, true);
+    connect(gCloseBtn, &QPushButton::clicked, [this]() {
+        m_simGripperOpen = false;
+        m_hydroView->updateNode("GRP1", "已夹紧", SchematicNodeState::Warn);
         sendDebugCommand("GRIPPER_CLOSE", "夹爪闭合");
     });
-    gripperRow->addWidget(gripTitle);
-    gripperRow->addWidget(gripOpenBtn);
-    gripperRow->addWidget(gripCloseBtn);
-    gripperRow->addWidget(gripState);
-    gripperRow->addStretch();
-    xyzLayout->addLayout(gripperRow);
-    xyzLayout->addStretch();
+    l3->addWidget(new QLabel("夹爪控制（单击原理图亦可直接切换）："));
+    l3->addLayout(gRow);
+    l3->addStretch();
+    m_inspStack->addWidget(p3); // 3
 
-    // --- 2. 送样推杆 & 开盖电机(进样器) (Reg 217–221) ---
-    auto *loaderCard = new QFrame();
-    loaderCard->setObjectName("CardFrame");
-    auto *loaderLayout = new QVBoxLayout(loaderCard);
-    loaderLayout->setContentsMargins(14, 12, 14, 12);
-    loaderLayout->setSpacing(12);
-
-    auto *loaderHeader = new QHBoxLayout();
-    auto *loaderTitle = new QLabel("🚀 送样推杆与开盖电机 (Reg 217–221)");
-    loaderTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    auto *loaderStepsSpin = new QSpinBox();
-    loaderStepsSpin->setRange(1, 65535);
-    loaderStepsSpin->setValue(1200);
-    loaderStepsSpin->setSuffix(" 步");
-    loaderStepsSpin->setFixedWidth(95);
-    auto *loaderSpeedSpin = new QSpinBox();
-    loaderSpeedSpin->setRange(300, 600);
-    loaderSpeedSpin->setValue(450);
-    loaderSpeedSpin->setFixedWidth(80);
-    auto *loaderSpeedBtn = makeSmallBtn("设速度");
-    connect(loaderSpeedBtn, &QPushButton::clicked, [this, loaderSpeedSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::LidPusherSpeed,
-                       static_cast<quint16>(loaderSpeedSpin->value()),
-                       QString("设置开盖/送样推杆速度为 %1 (300–600)").arg(loaderSpeedSpin->value()));
+    // Page 4: 比例阀流量设置 (FPV1 / FPV2)
+    auto *p4 = new QWidget();
+    auto *l4 = new QVBoxLayout(p4);
+    l4->setContentsMargins(0, 4, 0, 0);
+    l4->setSpacing(10);
+    m_flowLiveLabel = new QLabel("当前流量: -- mL/min");
+    m_flowLiveLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #1976D2;");
+    auto *flowSpin = new QDoubleSpinBox();
+    flowSpin->setRange(0.0, 1000.0);
+    flowSpin->setDecimals(1);
+    flowSpin->setValue(150.0);
+    flowSpin->setSuffix(" mL/min");
+    auto *flowSetBtn = makeBtn("下发目标流量", "SmallPrimaryBtn");
+    connect(flowSetBtn, &QPushButton::clicked, [this, flowSpin]() {
+        const bool isO2 = (m_activeFlowNodeId == "FPV1");
+        const quint16 reg = isO2 ? ModbusProtocol::WriteReg::O2FlowSetFloat
+                                 : ModbusProtocol::WriteReg::CarrierFlowSetFloat;
+        const QString name = isO2 ? "氧气比例阀 FPV1 [243]" : "载气比例阀 FPV2 [245]";
+        writeModbusFloatReg(reg, static_cast<float>(flowSpin->value()),
+                            QString("设置%1流量为 %2 mL/min").arg(name).arg(flowSpin->value(), 0, 'f', 1));
+        m_hydroView->updateNode(m_activeFlowNodeId,
+                                QString("设:%1").arg(flowSpin->value(), 0, 'f', 0),
+                                SchematicNodeState::Warn);
     });
-    loaderHeader->addWidget(loaderTitle);
-    loaderHeader->addStretch();
-    loaderHeader->addWidget(new QLabel("步数:"));
-    loaderHeader->addWidget(loaderStepsSpin);
-    loaderHeader->addWidget(new QLabel("速度:"));
-    loaderHeader->addWidget(loaderSpeedSpin);
-    loaderHeader->addWidget(loaderSpeedBtn);
-    loaderLayout->addLayout(loaderHeader);
+    l4->addWidget(m_flowLiveLabel);
+    l4->addWidget(new QLabel("目标流量设定:"));
+    l4->addWidget(flowSpin);
+    l4->addWidget(flowSetBtn);
+    l4->addStretch();
+    m_inspStack->addWidget(p4); // 4
 
-    auto *loaderGrid = new QGridLayout();
-    loaderGrid->setHorizontalSpacing(8);
-    loaderGrid->setVerticalSpacing(10);
-
-    auto *pushLbl = new QLabel("送样推杆:");
-    pushLbl->setStyleSheet("font-weight: bold;");
-    auto *pushFwdBtn  = makeSmallBtn("▶ 正转", "PrimaryBtn");
-    auto *pushBwdBtn  = makeSmallBtn("◀ 反转");
-    auto *pushStopBtn = makeSmallBtn("⏹ 停止");
-    auto *pushOrgSig = new QLabel();
-    auto *pushFwdSig = new QLabel();
-    setSignalBadge(pushOrgSig, "原点限位: 触发", true);
-    setSignalBadge(pushFwdSig, "前进限位: 未触发", false);
-
-    connect(pushFwdBtn, &QPushButton::clicked, [this, loaderStepsSpin, pushOrgSig, pushFwdSig, setSignalBadge]() {
-        setSignalBadge(pushOrgSig, "原点限位: 未触发", false);
-        setSignalBadge(pushFwdSig, "前进限位: 触发", true, true);
-        writeModbusReg(ModbusProtocol::WriteReg::PusherFwdSteps,
-                       static_cast<quint16>(loaderStepsSpin->value()),
-                       QString("送样推杆正转 %1 步").arg(loaderStepsSpin->value()));
-    });
-    connect(pushBwdBtn, &QPushButton::clicked, [this, loaderStepsSpin, pushOrgSig, pushFwdSig, setSignalBadge]() {
-        setSignalBadge(pushOrgSig, "原点限位: 触发", true);
-        setSignalBadge(pushFwdSig, "前进限位: 未触发", false);
-        writeModbusReg(ModbusProtocol::WriteReg::PusherRevSteps,
-                       static_cast<quint16>(loaderStepsSpin->value()),
-                       QString("送样推杆反转 %1 步").arg(loaderStepsSpin->value()));
-    });
-    connect(pushStopBtn, &QPushButton::clicked, [this]() {
-        sendDebugCommand("PUSHER_STOP", "送样推杆停止");
-    });
-    resetCallbacks.append([pushOrgSig, pushFwdSig, setSignalBadge]() {
-        setSignalBadge(pushOrgSig, "原点限位: 触发", true);
-        setSignalBadge(pushFwdSig, "前进限位: 未触发", false);
-    });
-
-    loaderGrid->addWidget(pushLbl, 0, 0);
-    loaderGrid->addWidget(pushFwdBtn, 0, 1);
-    loaderGrid->addWidget(pushBwdBtn, 0, 2);
-    loaderGrid->addWidget(pushStopBtn, 0, 3);
-    loaderGrid->addWidget(pushOrgSig, 0, 4);
-    loaderGrid->addWidget(pushFwdSig, 0, 5);
-
-    auto *injLbl = new QLabel("开盖电机(进样器):");
-    injLbl->setStyleSheet("font-weight: bold;");
-    auto *injOpenBtn  = makeSmallBtn("🔓 打开(反转)", "PrimaryBtn");
-    auto *injCloseBtn = makeSmallBtn("🔒 关闭(正转)");
-    auto *injStopBtn  = makeSmallBtn("⏹ 停止");
-    auto *injOpenSig  = new QLabel();
-    auto *injCloseSig = new QLabel();
-    setSignalBadge(injOpenSig, "完全打开(原点): 触发", true);
-    setSignalBadge(injCloseSig, "关闭状态: 未触发", false);
-
-    connect(injOpenBtn, &QPushButton::clicked, [this, loaderStepsSpin, injOpenSig, injCloseSig, setSignalBadge]() {
-        setSignalBadge(injOpenSig, "完全打开(原点): 触发", true);
-        setSignalBadge(injCloseSig, "关闭状态: 未触发", false);
-        writeModbusReg(ModbusProtocol::WriteReg::LidMotorRevSteps,
-                       static_cast<quint16>(loaderStepsSpin->value()),
-                       QString("开盖电机反转(打开) %1 步").arg(loaderStepsSpin->value()));
-    });
-    connect(injCloseBtn, &QPushButton::clicked, [this, loaderStepsSpin, injOpenSig, injCloseSig, setSignalBadge]() {
-        setSignalBadge(injOpenSig, "完全打开(原点): 未触发", false);
-        setSignalBadge(injCloseSig, "关闭状态: 触发", true, true);
-        writeModbusReg(ModbusProtocol::WriteReg::LidMotorFwdSteps,
-                       static_cast<quint16>(loaderStepsSpin->value()),
-                       QString("开盖电机正转(关闭) %1 步").arg(loaderStepsSpin->value()));
-    });
-    connect(injStopBtn, &QPushButton::clicked, [this]() {
-        sendDebugCommand("INJECTOR_STOP", "开盖电机停止");
-    });
-    resetCallbacks.append([injOpenSig, injCloseSig, setSignalBadge]() {
-        setSignalBadge(injOpenSig, "完全打开(原点): 触发", true);
-        setSignalBadge(injCloseSig, "关闭状态: 未触发", false);
-    });
-
-    loaderGrid->addWidget(injLbl, 1, 0);
-    loaderGrid->addWidget(injOpenBtn, 1, 1);
-    loaderGrid->addWidget(injCloseBtn, 1, 2);
-    loaderGrid->addWidget(injStopBtn, 1, 3);
-    loaderGrid->addWidget(injOpenSig, 1, 4);
-    loaderGrid->addWidget(injCloseSig, 1, 5);
-    loaderGrid->setColumnStretch(6, 1);
-
-    loaderLayout->addLayout(loaderGrid);
-    loaderLayout->addStretch();
-
-    hydroRow1->addWidget(xyzCard, 1);
-    hydroRow1->addWidget(loaderCard, 1);
-    contentLayout->addLayout(hydroRow1);
-
-    // --- 3. 气路比例阀、推水蠕动泵(214–216)、手动温控(230–232)与电磁阀(含 209 bit9) ---
-    auto *hydroFluidCard = new QFrame();
-    hydroFluidCard->setObjectName("CardFrame");
-    auto *hfLayout = new QVBoxLayout(hydroFluidCard);
-    hfLayout->setContentsMargins(14, 12, 14, 12);
-    hfLayout->setSpacing(10);
-
-    auto *hfTitle = new QLabel("💨 气路比例阀、推水蠕动泵 (Reg 214–216)、手动温控 (Reg 230–232) 与电磁阀");
-    hfTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    hfLayout->addWidget(hfTitle);
-
-    auto *analogRow = new QHBoxLayout();
-    analogRow->setSpacing(12);
-
-    auto *o2ValveSpin = new QDoubleSpinBox();
-    o2ValveSpin->setRange(0.0, 1000.0);
-    o2ValveSpin->setDecimals(1);
-    o2ValveSpin->setValue(150.0);
-    o2ValveSpin->setSuffix(" mL");
-    auto *o2SetBtn = makeSmallBtn("下发", "PrimaryBtn");
-    connect(o2SetBtn, &QPushButton::clicked, [this, o2ValveSpin]() {
-        sendDebugCommand(QString("SET_O2_VALVE=%1").arg(o2ValveSpin->value(), 0, 'f', 1),
-                         QString("设置氧气比例阀流量为 %1 mL").arg(o2ValveSpin->value(), 0, 'f', 1));
-    });
-
-    auto *carrierValveSpin = new QDoubleSpinBox();
-    carrierValveSpin->setRange(0.0, 1000.0);
-    carrierValveSpin->setDecimals(1);
-    carrierValveSpin->setValue(250.0);
-    carrierValveSpin->setSuffix(" mL");
-    auto *carrierSetBtn = makeSmallBtn("下发", "PrimaryBtn");
-    connect(carrierSetBtn, &QPushButton::clicked, [this, carrierValveSpin]() {
-        sendDebugCommand(QString("SET_CARRIER_VALVE=%1").arg(carrierValveSpin->value(), 0, 'f', 1),
-                         QString("设置载气比例阀流量为 %1 mL").arg(carrierValveSpin->value(), 0, 'f', 1));
-    });
-
-    // 推水/蒸汽蠕动泵 (Reg 214–216)
-    auto *waterStepsSpin = new QSpinBox();
-    waterStepsSpin->setRange(1, 65535);
-    waterStepsSpin->setValue(800);
-    waterStepsSpin->setSuffix(" 步");
-    auto *waterSpeedSpin = new QSpinBox();
-    waterSpeedSpin->setRange(300, 600);
-    waterSpeedSpin->setValue(400);
-    auto *waterFwdBtn = makeSmallBtn("正转", "PrimaryBtn");
-    auto *waterRevBtn = makeSmallBtn("反转");
-    auto *waterSpdBtn = makeSmallBtn("设速度");
-    connect(waterFwdBtn, &QPushButton::clicked, [this, waterStepsSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::WaterPumpFwdSteps,
-                       static_cast<quint16>(waterStepsSpin->value()),
-                       QString("推水蠕动泵正转 %1 步").arg(waterStepsSpin->value()));
-    });
-    connect(waterRevBtn, &QPushButton::clicked, [this, waterStepsSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::WaterPumpRevSteps,
-                       static_cast<quint16>(waterStepsSpin->value()),
-                       QString("推水蠕动泵反转 %1 步").arg(waterStepsSpin->value()));
-    });
-    connect(waterSpdBtn, &QPushButton::clicked, [this, waterSpeedSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::WaterPumpSpeed,
-                       static_cast<quint16>(waterSpeedSpin->value()),
-                       QString("推水蠕动泵速度设为 %1 (300–600)").arg(waterSpeedSpin->value()));
-    });
-
-    analogRow->addWidget(new QLabel("氧气阀:"));
-    analogRow->addWidget(o2ValveSpin);
-    analogRow->addWidget(o2SetBtn);
-    analogRow->addWidget(new QLabel("载气阀:"));
-    analogRow->addWidget(carrierValveSpin);
-    analogRow->addWidget(carrierSetBtn);
-    analogRow->addWidget(new QLabel("推水蠕动泵:"));
-    analogRow->addWidget(waterStepsSpin);
-    analogRow->addWidget(waterFwdBtn);
-    analogRow->addWidget(waterRevBtn);
-    analogRow->addWidget(new QLabel("速:"));
-    analogRow->addWidget(waterSpeedSpin);
-    analogRow->addWidget(waterSpdBtn);
-    analogRow->addStretch();
-    hfLayout->addLayout(analogRow);
-
-    // 手动温控调试行 (Reg 230–232)
-    auto *manualHeatRow = new QHBoxLayout();
-    manualHeatRow->setSpacing(12);
+    // Page 5: 高温炉手动温控 (FT1: Reg 230–232)
+    auto *p5 = new QWidget();
+    auto *l5 = new QVBoxLayout(p5);
+    l5->setContentsMargins(0, 4, 0, 0);
+    l5->setSpacing(10);
+    m_ft1LiveLabel = new QLabel("当前炉温: -- ℃ | 占空比: --%");
+    m_ft1LiveLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #E65100;");
+    auto *ftGrid = new QGridLayout();
     auto *dutySpin = new QSpinBox();
     dutySpin->setRange(0, 100);
     dutySpin->setValue(30);
     dutySpin->setSuffix(" %");
-    auto *dutyBtn = makeSmallBtn("下发占空比", "PrimaryBtn");
+    auto *dutyBtn = makeBtn("下发[230]", "SmallPrimaryBtn");
+    auto *freqSpin = new QSpinBox();
+    freqSpin->setRange(1, 5000);
+    freqSpin->setValue(100);
+    freqSpin->setToolTip("默认 ×0.1 Hz");
+    auto *freqBtn = makeBtn("下发[231]");
+    ftGrid->addWidget(new QLabel("占空比:"), 0, 0);
+    ftGrid->addWidget(dutySpin, 0, 1);
+    ftGrid->addWidget(dutyBtn, 0, 2);
+    ftGrid->addWidget(new QLabel("频率(×0.1Hz):"), 1, 0);
+    ftGrid->addWidget(freqSpin, 1, 1);
+    ftGrid->addWidget(freqBtn, 1, 2);
+    auto *heatRow = new QHBoxLayout();
+    auto *heatStart = makeBtn("🔥 开始升温 [232=1]", "SmallPrimaryBtn");
+    auto *heatStop  = makeBtn("❄️ 停止升温 [232=0]");
+    heatRow->addWidget(heatStart);
+    heatRow->addWidget(heatStop);
     connect(dutyBtn, &QPushButton::clicked, [this, dutySpin]() {
         writeModbusReg(ModbusProtocol::WriteReg::ManualHeatDuty,
                        static_cast<quint16>(dutySpin->value()),
                        QString("手动设置加热占空比 %1%").arg(dutySpin->value()));
     });
-
-    auto *freqSpin = new QSpinBox();
-    freqSpin->setRange(1, 5000);
-    freqSpin->setValue(100);
-    freqSpin->setToolTip("默认 ×0.1 Hz");
-    auto *freqBtn = makeSmallBtn("下发频率");
     connect(freqBtn, &QPushButton::clicked, [this, freqSpin]() {
         writeModbusReg(ModbusProtocol::WriteReg::ManualHeatFreq,
                        static_cast<quint16>(freqSpin->value()),
-                       QString("手动设置加热频率寄存器=%1 (×0.1 Hz)").arg(freqSpin->value()));
+                       QString("手动设置加热频率=%1 (×0.1 Hz)").arg(freqSpin->value()));
     });
-
-    auto *heatStartBtn = makeSmallBtn("🔥 开始升温 [232=1]", "PrimaryBtn");
-    auto *heatStopBtn = makeSmallBtn("❄️ 停止升温 [232=0]");
-    connect(heatStartBtn, &QPushButton::clicked, [this]() {
-        writeModbusReg(ModbusProtocol::WriteReg::HeatingEnable, 1, "开始升温");
+    connect(heatStart, &QPushButton::clicked, [this]() {
+        writeModbusReg(ModbusProtocol::WriteReg::HeatingEnable, 1, "开始升温 [232=1]");
     });
-    connect(heatStopBtn, &QPushButton::clicked, [this]() {
-        writeModbusReg(ModbusProtocol::WriteReg::HeatingEnable, 0, "停止升温");
+    connect(heatStop, &QPushButton::clicked, [this]() {
+        writeModbusReg(ModbusProtocol::WriteReg::HeatingEnable, 0, "停止升温 [232=0]");
     });
+    l5->addWidget(m_ft1LiveLabel);
+    l5->addLayout(ftGrid);
+    l5->addLayout(heatRow);
+    l5->addStretch();
+    m_inspStack->addWidget(p5); // 5
 
-    manualHeatRow->addWidget(new QLabel("手动占空比 [230]:"));
-    manualHeatRow->addWidget(dutySpin);
-    manualHeatRow->addWidget(dutyBtn);
-    manualHeatRow->addWidget(new QLabel("手动频率 [231]:"));
-    manualHeatRow->addWidget(freqSpin);
-    manualHeatRow->addWidget(freqBtn);
-    manualHeatRow->addWidget(heatStartBtn);
-    manualHeatRow->addWidget(heatStopBtn);
-    manualHeatRow->addStretch();
-    hfLayout->addLayout(manualHeatRow);
+    // Page 6: 制冷器温度设置 (TEC1: Reg 247–248)
+    auto *p6 = new QWidget();
+    auto *l6 = new QVBoxLayout(p6);
+    l6->setContentsMargins(0, 4, 0, 0);
+    l6->setSpacing(10);
+    m_tec1LiveLabel = new QLabel("当前冷凝温度: -- ℃");
+    m_tec1LiveLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #1976D2;");
+    auto *tecSpin = new QDoubleSpinBox();
+    tecSpin->setRange(-20.0, 50.0);
+    tecSpin->setDecimals(1);
+    tecSpin->setValue(4.0);
+    tecSpin->setSuffix(" ℃");
+    auto *tecBtn = makeBtn("下发制冷温度 [247]", "SmallPrimaryBtn");
+    connect(tecBtn, &QPushButton::clicked, [this, tecSpin]() {
+        writeModbusFloatReg(ModbusProtocol::WriteReg::CondenserTempSetFloat,
+                            static_cast<float>(tecSpin->value()),
+                            QString("设置冷凝目标温度为 %1 ℃ [Reg247]").arg(tecSpin->value(), 0, 'f', 1));
+        m_hydroView->updateNode("TEC1",
+                                QString("设:%1℃").arg(tecSpin->value(), 0, 'f', 1),
+                                SchematicNodeState::Warn);
+    });
+    l6->addWidget(m_tec1LiveLabel);
+    l6->addWidget(new QLabel("目标冷凝温度:"));
+    l6->addWidget(tecSpin);
+    l6->addWidget(tecBtn);
+    l6->addStretch();
+    m_inspStack->addWidget(p6); // 6
 
-    // 开关阀网格（夹管阀使用 Reg 209 bit9，其余电磁阀使用辅助命令）
-    auto *valveGrid = new QGridLayout();
-    valveGrid->setHorizontalSpacing(14);
-    valveGrid->setVerticalSpacing(8);
-
-    struct ValveDef { QString name; QString code; quint16 modbusBit209; };
-    const QList<ValveDef> hydroValves = {
-        {"气体总开关 SV1",           "SV1_GAS_MAIN",    0},
-        {"1号集液杯推送阀 SV2",      "SV2_CUP1_PUSH",   0},
-        {"2号集液杯推送阀 SV3",      "SV3_CUP2_PUSH",   0},
-        {"气密性夹管阀 [209.b9]",    "PINCH_VALVE",     ModbusProtocol::Reg209Bit::PinchValve},
-        {"三通阀 1",                 "THREE_WAY_1",     0},
-        {"集液杯清洗泵",             "CUP_WASH_PUMP",   0},
-        {"去集液杯三通阀 2",         "THREE_WAY_2_CUP", 0}
-    };
-
-    for (int i = 0; i < hydroValves.size(); ++i) {
-        const int r = i / 3;
-        const int cBase = (i % 3) * 4;
-        auto *vName = new QLabel(hydroValves[i].name + ":");
-        vName->setStyleSheet("font-weight: 500;");
-        auto *openBtn = makeSmallBtn("开", "PrimaryBtn");
-        auto *closeBtn = makeSmallBtn("合");
-        auto *stLbl = new QLabel();
-        setSignalBadge(stLbl, "关闭", false);
-
-        const QString vCode = hydroValves[i].code;
-        const QString vTitle = hydroValves[i].name;
-        const quint16 bit209 = hydroValves[i].modbusBit209;
-        connect(openBtn, &QPushButton::clicked, [this, vCode, vTitle, bit209, stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "开启", true);
-            if (bit209 != 0) {
-                writeModbusValveBit(bit209, true, vTitle + " -> 打开");
-            } else {
-                sendDebugCommand(vCode + "_OPEN", vTitle + " -> 打开");
+    // Page 7: 四路柱塞泵 (PLP1-PLP4: Reg 200-203)
+    auto *p7 = new QWidget();
+    auto *l7 = new QVBoxLayout(p7);
+    l7->setContentsMargins(0, 4, 0, 0);
+    l7->setSpacing(10);
+    m_plungerStatusLabel = new QLabel("复位信号: --");
+    m_plungerStatusLabel->setStyleSheet("font-size: 12px; color: #37474F; background: #F5F7FA; padding: 8px; border-radius: 6px;");
+    m_plungerTurnsSpin = new QSpinBox();
+    m_plungerTurnsSpin->setRange(1, 100);
+    m_plungerTurnsSpin->setValue(1);
+    m_plungerTurnsSpin->setSuffix(" 圈 (1圈=200μL)");
+    auto *pRow = new QHBoxLayout();
+    auto *pRunBtn  = makeBtn("▶ 启动进液", "SmallPrimaryBtn");
+    auto *pInitBtn = makeBtn("🔄 复位 [0xFFFF]");
+    pRow->addWidget(pRunBtn);
+    pRow->addWidget(pInitBtn);
+    connect(pRunBtn, &QPushButton::clicked, [this]() {
+        for (const auto &pm : plungerMetas()) {
+            if (pm.nodeId == m_activePlungerNodeId) {
+                const quint16 t = static_cast<quint16>(m_plungerTurnsSpin->value());
+                writeModbusReg(pm.regAddr, t, QString("%1 启动 %2 圈 (%3 μL)").arg(pm.tag).arg(t).arg(t * 200));
+                break;
             }
-        });
-        connect(closeBtn, &QPushButton::clicked, [this, vCode, vTitle, bit209, stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "关闭", false);
-            if (bit209 != 0) {
-                writeModbusValveBit(bit209, false, vTitle + " -> 关闭");
-            } else {
-                sendDebugCommand(vCode + "_CLOSE", vTitle + " -> 关闭");
+        }
+    });
+    connect(pInitBtn, &QPushButton::clicked, [this]() {
+        for (const auto &pm : plungerMetas()) {
+            if (pm.nodeId == m_activePlungerNodeId) {
+                writeModbusReg(pm.regAddr, ModbusProtocol::WriteReg::PumpResetValue,
+                               QString("%1 发送复位指令 0xFFFF").arg(pm.tag));
+                break;
             }
-        });
-        resetCallbacks.append([stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "关闭", false);
-        });
-
-        valveGrid->addWidget(vName, r, cBase);
-        valveGrid->addWidget(openBtn, r, cBase + 1);
-        valveGrid->addWidget(closeBtn, r, cBase + 2);
-        valveGrid->addWidget(stLbl, r, cBase + 3);
-    }
-    valveGrid->setColumnStretch(12, 1);
-    hfLayout->addLayout(valveGrid);
-    contentLayout->addWidget(hydroFluidCard);
-
-    // =========================================================================
-    // 第二部分：滴定模块
-    // =========================================================================
-    auto *titraHeader = new QLabel("⚗️ 滴定模块调试");
-    titraHeader->setStyleSheet("font-size: 15px; font-weight: bold; color: #00897B; padding-left: 2px;");
-    contentLayout->addWidget(titraHeader);
-
-    auto *titraRow = new QHBoxLayout();
-    titraRow->setSpacing(14);
-
-    // --- 1. 传感器、定容/搅拌/电极切换 (204,205,207,208)、注射泵 (210–212) 与阀泵 (209) ---
-    auto *titraCtrlCard = new QFrame();
-    titraCtrlCard->setObjectName("CardFrame");
-    auto *tcLayout = new QVBoxLayout(titraCtrlCard);
-    tcLayout->setContentsMargins(14, 12, 14, 12);
-    tcLayout->setSpacing(10);
-
-    auto *tcTitle = new QLabel("🔬 传感器、定容搅拌电极 (204–208)、注射泵 (210–212) 与阀泵 (209)");
-    tcTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    tcLayout->addWidget(tcTitle);
-
-    // 定容超声传感器信号 (Reg 109) & 开始定容 (Reg 207) & 信号字 (Reg 106)
-    auto *ultraRow = new QHBoxLayout();
-    ultraRow->setSpacing(8);
-    auto *ultraLbl = new QLabel("📡 定容超声:");
-    ultraLbl->setStyleSheet("font-weight: bold;");
-    m_ultraSigLabel = new QLabel();
-    setSignalBadge(m_ultraSigLabel, "未到液位 [109=0]", false);
-    auto *startFixedVolBtn = makeSmallBtn("开始定容 [207=1]", "PrimaryBtn");
-    connect(startFixedVolBtn, &QPushButton::clicked, [this]() {
-        writeModbusReg(ModbusProtocol::WriteReg::StartFixedVol, 1, "开始定容 [Reg207=1]");
+        }
     });
-    auto *fixedPumpSpdSpin = new QSpinBox();
-    fixedPumpSpdSpin->setRange(300, 600);
-    fixedPumpSpdSpin->setValue(450);
-    auto *fixedPumpSpdBtn = makeSmallBtn("定容泵速[204]");
-    connect(fixedPumpSpdBtn, &QPushButton::clicked, [this, fixedPumpSpdSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::FixedVolPumpSpeed,
-                       static_cast<quint16>(fixedPumpSpdSpin->value()),
-                       QString("设置定容蠕动泵速度 %1 (300–600)").arg(fixedPumpSpdSpin->value()));
-    });
-    m_reg106Label = new QLabel();
-    setSignalBadge(m_reg106Label, "信号字 [106]: 0x0000", false);
-    ultraRow->addWidget(ultraLbl);
-    ultraRow->addWidget(m_ultraSigLabel);
-    ultraRow->addWidget(startFixedVolBtn);
-    ultraRow->addWidget(fixedPumpSpdSpin);
-    ultraRow->addWidget(fixedPumpSpdBtn);
-    ultraRow->addWidget(m_reg106Label);
-    ultraRow->addStretch();
-    tcLayout->addLayout(ultraRow);
+    l7->addWidget(m_plungerStatusLabel);
+    l7->addWidget(new QLabel("进液圈数:"));
+    l7->addWidget(m_plungerTurnsSpin);
+    l7->addLayout(pRow);
+    l7->addStretch();
+    m_inspStack->addWidget(p7); // 7
 
-    // 搅拌电机转速 (Reg 205) & 电极切换 (Reg 208)
-    auto *stirElecRow = new QHBoxLayout();
-    stirElecRow->setSpacing(8);
+    // Page 8: AgNO3 注射泵 (SP1: Reg 210–212)
+    auto *p8 = new QWidget();
+    auto *l8 = new QVBoxLayout(p8);
+    l8->setContentsMargins(0, 4, 0, 0);
+    l8->setSpacing(8);
+    m_syrLiveLabel = new QLabel("当前活塞位置 [108]: 0 步");
+    m_syrLiveLabel->setStyleSheet("font-size: 12px; font-weight: bold; color: #1976D2;");
+    auto *sCmdGrid = new QGridLayout();
+    auto *sLeft  = makeBtn("左初始化(1)");
+    auto *sRight = makeBtn("右初始化(2)");
+    auto *sFill  = makeBtn("抽满(3)", "SmallPrimaryBtn");
+    auto *sPause = makeBtn("暂停(4)");
+    auto *sQuery = makeBtn("查位置(5)");
+    sCmdGrid->addWidget(sLeft, 0, 0);
+    sCmdGrid->addWidget(sRight, 0, 1);
+    sCmdGrid->addWidget(sFill, 1, 0);
+    sCmdGrid->addWidget(sPause, 1, 1);
+    sCmdGrid->addWidget(sQuery, 2, 0, 1, 2);
+
+    auto *sStepSpin = new QSpinBox();
+    sStepSpin->setRange(1, 65535);
+    sStepSpin->setValue(500);
+    sStepSpin->setSuffix(" 步");
+    auto *sStepRow = new QHBoxLayout();
+    auto *sPush = makeBtn("推进 [211]", "SmallPrimaryBtn");
+    auto *sDraw = makeBtn("抽取 [212]", "SmallPrimaryBtn");
+    sStepRow->addWidget(sPush);
+    sStepRow->addWidget(sDraw);
+
+    connect(sLeft,  &QPushButton::clicked, [this]() { writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 1, "注射泵左初始化 [210=1]"); });
+    connect(sRight, &QPushButton::clicked, [this]() { writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 2, "注射泵右初始化 [210=2]"); });
+    connect(sFill,  &QPushButton::clicked, [this]() { writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 3, "注射泵抽满 [210=3]"); });
+    connect(sPause, &QPushButton::clicked, [this]() { writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 4, "注射泵暂停 [210=4]"); });
+    connect(sQuery, &QPushButton::clicked, [this]() { writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 5, "查询注射泵当前位置 [210=5]"); });
+    connect(sPush,  &QPushButton::clicked, [this, sStepSpin]() {
+        writeModbusReg(ModbusProtocol::WriteReg::SyringePushSteps, static_cast<quint16>(sStepSpin->value()),
+                       QString("注射泵推进 %1 步 [211]").arg(sStepSpin->value()));
+    });
+    connect(sDraw,  &QPushButton::clicked, [this, sStepSpin]() {
+        writeModbusReg(ModbusProtocol::WriteReg::SyringeDrawSteps, static_cast<quint16>(sStepSpin->value()),
+                       QString("注射泵抽取 %1 步 [212]").arg(sStepSpin->value()));
+    });
+
+    l8->addWidget(m_syrLiveLabel);
+    l8->addLayout(sCmdGrid);
+    l8->addWidget(new QLabel("步数控制:"));
+    l8->addWidget(sStepSpin);
+    l8->addLayout(sStepRow);
+    l8->addStretch();
+    m_inspStack->addWidget(p8); // 8
+
+    // Page 9: 定容控制 (LS1 / PP2: Reg 204, 207)
+    auto *p9 = new QWidget();
+    auto *l9 = new QVBoxLayout(p9);
+    l9->setContentsMargins(0, 4, 0, 0);
+    l9->setSpacing(10);
+    m_fixedVolLiveLabel = new QLabel("定容超声 [109]: 未到液位");
+    m_fixedVolLiveLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #37474F;");
+    auto *fvSpdSpin = new QSpinBox();
+    fvSpdSpin->setRange(300, 600);
+    fvSpdSpin->setValue(450);
+    fvSpdSpin->setSuffix(" rpm");
+    auto *fvSpdBtn = makeBtn("设置定容泵速 [204]");
+    auto *fvBtnRow = new QHBoxLayout();
+    auto *fvStart = makeBtn("▶ 开始定容 [207=1]", "SmallPrimaryBtn");
+    auto *fvStop  = makeBtn("⏹ 停止定容 [207=0]");
+    fvBtnRow->addWidget(fvStart);
+    fvBtnRow->addWidget(fvStop);
+    connect(fvSpdBtn, &QPushButton::clicked, [this, fvSpdSpin]() {
+        writeModbusReg(ModbusProtocol::WriteReg::FixedVolPumpSpeed, static_cast<quint16>(fvSpdSpin->value()),
+                       QString("设置定容蠕动泵速度 %1 rpm [204]").arg(fvSpdSpin->value()));
+    });
+    connect(fvStart, &QPushButton::clicked, [this]() {
+        writeModbusReg(ModbusProtocol::WriteReg::StartFixedVol, 1, "开始定容 [207=1]");
+    });
+    connect(fvStop, &QPushButton::clicked, [this]() {
+        writeModbusReg(ModbusProtocol::WriteReg::StartFixedVol, 0, "停止定容 [207=0]");
+    });
+    l9->addWidget(m_fixedVolLiveLabel);
+    l9->addWidget(new QLabel("定容蠕动泵速度 (300–600):"));
+    l9->addWidget(fvSpdSpin);
+    l9->addWidget(fvSpdBtn);
+    l9->addLayout(fvBtnRow);
+    l9->addStretch();
+    m_inspStack->addWidget(p9); // 9
+
+    // Page 10: 搅拌电机 (BLDC1: Reg 205)
+    auto *p10 = new QWidget();
+    auto *l10 = new QVBoxLayout(p10);
+    l10->setContentsMargins(0, 4, 0, 0);
+    l10->setSpacing(10);
+    m_stirLiveLabel = new QLabel("当前转速 [107]: 0 rpm");
+    m_stirLiveLabel->setStyleSheet("font-size: 13px; font-weight: bold; color: #1976D2;");
     auto *stirSpin = new QSpinBox();
-    stirSpin->setRange(300, 1000);
+    stirSpin->setRange(0, 1000);
     stirSpin->setValue(600);
     stirSpin->setSuffix(" rpm");
-    auto *stirSetBtn = makeSmallBtn("设搅拌转速 [205]", "PrimaryBtn");
+    auto *stirSetBtn = makeBtn("下发转速 [205]", "SmallPrimaryBtn");
+    auto *stirStopBtn = makeBtn("⏹ 停止搅拌 [205=0]");
     connect(stirSetBtn, &QPushButton::clicked, [this, stirSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::StirrerSetRpm,
-                       static_cast<quint16>(stirSpin->value()),
-                       QString("设置搅拌电机转速 %1 rpm (300–1000)").arg(stirSpin->value()));
+        writeModbusReg(ModbusProtocol::WriteReg::StirrerSetRpm, static_cast<quint16>(stirSpin->value()),
+                       QString("设置搅拌电机转速 %1 rpm [205]").arg(stirSpin->value()));
     });
-
-    auto *elecCombo = new QComboBox();
-    elecCombo->addItem("0: 两个电极均断开", 0);
-    elecCombo->addItem("1: F 电极", 1);
-    elecCombo->addItem("2: CL 电极", 2);
-    auto *elecSetBtn = makeSmallBtn("电极切换 [208]", "PrimaryBtn");
-    connect(elecSetBtn, &QPushButton::clicked, [this, elecCombo]() {
-        const quint16 val = static_cast<quint16>(elecCombo->currentData().toUInt());
-        writeModbusReg(ModbusProtocol::WriteReg::ElectrodeSwitch, val,
-                       QString("电极切换 -> %1").arg(elecCombo->currentText()));
+    connect(stirStopBtn, &QPushButton::clicked, [this]() {
+        writeModbusReg(ModbusProtocol::WriteReg::StirrerSetRpm, 0, "停止搅拌电机 [205=0]");
     });
+    l10->addWidget(m_stirLiveLabel);
+    l10->addWidget(new QLabel("目标转速 (300–1000 rpm):"));
+    l10->addWidget(stirSpin);
+    l10->addWidget(stirSetBtn);
+    l10->addWidget(stirStopBtn);
+    l10->addStretch();
+    m_inspStack->addWidget(p10); // 10
 
-    stirElecRow->addWidget(new QLabel("🌀 搅拌:"));
-    stirElecRow->addWidget(stirSpin);
-    stirElecRow->addWidget(stirSetBtn);
-    stirElecRow->addSpacing(8);
-    stirElecRow->addWidget(new QLabel("⚡ 电极:"));
-    stirElecRow->addWidget(elecCombo);
-    stirElecRow->addWidget(elecSetBtn);
-    stirElecRow->addStretch();
-    tcLayout->addLayout(stirElecRow);
-
-    // AgNO3 注射泵命令 (Reg 210) 与步数控制 (Reg 211/212)
-    auto *syrRow1 = new QHBoxLayout();
-    syrRow1->setSpacing(6);
-    auto *syrLbl = new QLabel("💉 注射泵 [210]:");
-    syrLbl->setStyleSheet("font-weight: bold;");
-    auto *syrLeftBtn  = makeSmallBtn("左初始化(1)");
-    auto *syrRightBtn = makeSmallBtn("右初始化(2)");
-    auto *syrFillBtn  = makeSmallBtn("抽满(3)", "PrimaryBtn");
-    auto *syrPauseBtn = makeSmallBtn("暂停(4)");
-    auto *syrQueryBtn = makeSmallBtn("查位置(5)");
-    auto *syrState = new QLabel();
-    setSignalBadge(syrState, "待机", false);
-
-    connect(syrLeftBtn, &QPushButton::clicked, [this, syrState, setSignalBadge]() {
-        setSignalBadge(syrState, "左初始化", true);
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 1, "注射泵初始化在左侧 [210=1]");
+    // Page 11: 电极切换 (ELECTRODE: Reg 208)
+    auto *p11 = new QWidget();
+    auto *l11 = new QVBoxLayout(p11);
+    l11->setContentsMargins(0, 4, 0, 0);
+    l11->setSpacing(10);
+    m_elecLiveLabel = new QLabel("F电极: -- mV | Cl电极: -- mV");
+    m_elecLiveLabel->setStyleSheet("font-size: 12px; font-weight: bold; color: #1976D2;");
+    auto *eOff = makeBtn("0: 两个电极均断开");
+    auto *eF   = makeBtn("1: 切换至 F 电极", "SmallPrimaryBtn");
+    auto *eCl  = makeBtn("2: 切换至 CL 电极", "SmallPrimaryBtn");
+    connect(eOff, &QPushButton::clicked, [this]() {
+        m_selectedElectrode = 0;
+        m_titraView->updateNode("ELECTRODE", "断开", SchematicNodeState::Off);
+        writeModbusReg(ModbusProtocol::WriteReg::ElectrodeSwitch, 0, "电极切换 -> 0: 全断开");
     });
-    connect(syrRightBtn, &QPushButton::clicked, [this, syrState, setSignalBadge]() {
-        setSignalBadge(syrState, "右初始化", true);
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 2, "注射泵初始化在右侧 [210=2]");
+    connect(eF, &QPushButton::clicked, [this]() {
+        m_selectedElectrode = 1;
+        m_titraView->updateNode("ELECTRODE", QString("F:%1mV").arg(m_lastTelemetry.fVoltageMv, 0, 'f', 1), SchematicNodeState::On);
+        writeModbusReg(ModbusProtocol::WriteReg::ElectrodeSwitch, 1, "电极切换 -> 1: F 电极");
     });
-    connect(syrFillBtn, &QPushButton::clicked, [this, syrState, setSignalBadge]() {
-        setSignalBadge(syrState, "抽满中", true);
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 3, "注射泵把液体抽满 [210=3]");
+    connect(eCl, &QPushButton::clicked, [this]() {
+        m_selectedElectrode = 2;
+        m_titraView->updateNode("ELECTRODE", QString("Cl:%1mV").arg(m_lastTelemetry.clVoltageMv, 0, 'f', 1), SchematicNodeState::Warn);
+        writeModbusReg(ModbusProtocol::WriteReg::ElectrodeSwitch, 2, "电极切换 -> 2: CL 电极");
     });
-    connect(syrPauseBtn, &QPushButton::clicked, [this, syrState, setSignalBadge]() {
-        setSignalBadge(syrState, "已暂停", false);
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 4, "注射泵暂停操作 [210=4]");
-    });
-    connect(syrQueryBtn, &QPushButton::clicked, [this]() {
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeCmd, 5, "查询注射泵当前活塞位置(反映至108) [210=5]");
-    });
-    resetCallbacks.append([syrState, setSignalBadge]() {
-        setSignalBadge(syrState, "待机", false);
-    });
+    l11->addWidget(m_elecLiveLabel);
+    l11->addWidget(eOff);
+    l11->addWidget(eF);
+    l11->addWidget(eCl);
+    l11->addStretch();
+    m_inspStack->addWidget(p11); // 11
 
-    syrRow1->addWidget(syrLbl);
-    syrRow1->addWidget(syrLeftBtn);
-    syrRow1->addWidget(syrRightBtn);
-    syrRow1->addWidget(syrFillBtn);
-    syrRow1->addWidget(syrPauseBtn);
-    syrRow1->addWidget(syrQueryBtn);
-    syrRow1->addWidget(syrState);
-    syrRow1->addStretch();
-    tcLayout->addLayout(syrRow1);
+    // Page 12: 只读传感器信息页
+    auto *p12 = new QWidget();
+    auto *l12 = new QVBoxLayout(p12);
+    l12->setContentsMargins(0, 4, 0, 0);
+    l12->setSpacing(10);
+    m_sensorLiveLabel = new QLabel("--");
+    m_sensorLiveLabel->setWordWrap(true);
+    m_sensorLiveLabel->setStyleSheet("font-size: 13px; color: #37474F; background: #F5F7FA; padding: 10px; border-radius: 6px;");
+    l12->addWidget(m_sensorLiveLabel);
+    l12->addStretch();
+    m_inspStack->addWidget(p12); // 12
+}
 
-    auto *syrRow2 = new QHBoxLayout();
-    syrRow2->setSpacing(8);
-    auto *syrStepsSpin = new QSpinBox();
-    syrStepsSpin->setRange(1, 65535);
-    syrStepsSpin->setValue(500);
-    syrStepsSpin->setSuffix(" 步");
-    auto *syrPushBtn = makeSmallBtn("推进步数 [211]", "PrimaryBtn");
-    auto *syrDrawBtn = makeSmallBtn("抽取步数 [212]", "PrimaryBtn");
-    connect(syrPushBtn, &QPushButton::clicked, [this, syrStepsSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::SyringePushSteps,
-                       static_cast<quint16>(syrStepsSpin->value()),
-                       QString("注射泵推进 %1 步 [Reg211]").arg(syrStepsSpin->value()));
-    });
-    connect(syrDrawBtn, &QPushButton::clicked, [this, syrStepsSpin]() {
-        writeModbusReg(ModbusProtocol::WriteReg::SyringeDrawSteps,
-                       static_cast<quint16>(syrStepsSpin->value()),
-                       QString("注射泵抽取 %1 步 [Reg212]").arg(syrStepsSpin->value()));
-    });
-    syrRow2->addWidget(new QLabel("步数控制:"));
-    syrRow2->addWidget(syrStepsSpin);
-    syrRow2->addWidget(syrPushBtn);
-    syrRow2->addWidget(syrDrawBtn);
-    syrRow2->addStretch();
-    tcLayout->addLayout(syrRow2);
+void DebugPage::onSchematicNodeClicked(const QString &moduleKey, const QString &nodeId) {
+    m_selectedNodeId = nodeId;
+    m_hydroView->setSelectedNode(moduleKey == "hydro" ? nodeId : QString());
+    m_titraView->setSelectedNode(moduleKey == "titra" ? nodeId : QString());
 
-    // 滴定模块泵阀开关（真空泵=209 bit8, 排废阀=209 bit7）
-    auto *titraValveGrid = new QGridLayout();
-    titraValveGrid->setHorizontalSpacing(12);
-    titraValveGrid->setVerticalSpacing(8);
+    // 1. 开关阀与泵：单击直接切换状态并显示在检查器
+    for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+        if (v.nodeId == nodeId) {
+            m_activeValveNodeId = nodeId;
+            const quint16 curState = (m_client && m_client->isConnected())
+                                         ? m_client->cachedValveState()
+                                         : m_simValveState209;
+            const bool nextOpen = ((curState & v.bitMask) == 0);
+            writeModbusValveBit(v.bitMask, nextOpen,
+                                v.fullName + (nextOpen ? " -> 开启" : " -> 关闭"));
+            refreshValveNodeDisplay(v.nodeId, v.bitMask);
 
-    const QList<ValveDef> titraValves = {
-        {"清洗泵",                     "TITRA_WASH_PUMP",   0},
-        {"真空泵(抽气) [209.b8]",      "TITRA_VACUUM_PUMP", ModbusProtocol::Reg209Bit::VacuumPump},
-        {"排废阀(排液) [209.b7]",      "TITRA_DRAIN_VALVE", ModbusProtocol::Reg209Bit::DrainValve},
-        {"缓冲瓶排气",                 "BUFFER_VENT_VALVE", 0}
-    };
-
-    for (int i = 0; i < titraValves.size(); ++i) {
-        const int r = i / 2;
-        const int cBase = (i % 2) * 4;
-        auto *vName = new QLabel(titraValves[i].name + ":");
-        vName->setStyleSheet("font-weight: 500;");
-        auto *openBtn = makeSmallBtn("开", "PrimaryBtn");
-        auto *closeBtn = makeSmallBtn("合");
-        auto *stLbl = new QLabel();
-        setSignalBadge(stLbl, "关闭", false);
-
-        const QString vCode = titraValves[i].code;
-        const QString vTitle = titraValves[i].name;
-        const quint16 bit209 = titraValves[i].modbusBit209;
-        connect(openBtn, &QPushButton::clicked, [this, vCode, vTitle, bit209, stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "开启", true);
-            if (bit209 != 0) {
-                writeModbusValveBit(bit209, true, vTitle + " -> 打开");
-            } else {
-                sendDebugCommand(vCode + "_OPEN", vTitle + " -> 打开");
-            }
-        });
-        connect(closeBtn, &QPushButton::clicked, [this, vCode, vTitle, bit209, stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "关闭", false);
-            if (bit209 != 0) {
-                writeModbusValveBit(bit209, false, vTitle + " -> 关闭");
-            } else {
-                sendDebugCommand(vCode + "_CLOSE", vTitle + " -> 关闭");
-            }
-        });
-        resetCallbacks.append([stLbl, setSignalBadge]() {
-            setSignalBadge(stLbl, "关闭", false);
-        });
-
-        titraValveGrid->addWidget(vName, r, cBase);
-        titraValveGrid->addWidget(openBtn, r, cBase + 1);
-        titraValveGrid->addWidget(closeBtn, r, cBase + 2);
-        titraValveGrid->addWidget(stLbl, r, cBase + 3);
+            m_inspTitleLabel->setText(v.tag);
+            m_inspSubLabel->setText(v.fullName);
+            m_valveOpenBtn->setText(v.isThreeWay ? "切至 2号杯 (置1)" : "开启 (置1)");
+            m_valveCloseBtn->setText(v.isThreeWay ? "切至 1号杯 (清0)" : "关闭 (清0)");
+            m_valveInfoLabel->setText(QString("当前状态: %1")
+                                          .arg(v.isThreeWay ? (nextOpen ? "2号杯" : "1号杯")
+                                                            : (nextOpen ? "开启" : "关闭")));
+            m_inspStack->setCurrentIndex(1);
+            return;
+        }
     }
-    titraValveGrid->setColumnStretch(8, 1);
-    tcLayout->addLayout(titraValveGrid);
-    tcLayout->addStretch();
 
-    // --- 2. 四路柱塞泵调试 (Reg 200–203：圈数，1圈=200uL，0xFFFF=复位) ---
-    auto *plungerDbgCard = new QFrame();
-    plungerDbgCard->setObjectName("CardFrame");
-    auto *pdLayout = new QVBoxLayout(plungerDbgCard);
-    pdLayout->setContentsMargins(14, 12, 14, 12);
-    pdLayout->setSpacing(10);
-
-    auto *pdTitle = new QLabel("💧 试剂柱塞泵单步调试 (Reg 200–203，1圈=200μL，复位=0xFFFF)");
-    pdTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    pdLayout->addWidget(pdTitle);
-
-    auto *pdGrid = new QGridLayout();
-    pdGrid->setHorizontalSpacing(10);
-    pdGrid->setVerticalSpacing(8);
-
-    struct PumpDbgDef { QString name; quint16 regAddr; };
-    const QList<PumpDbgDef> plungerPumps = {
-        {"TISAB 缓冲液 [200]", ModbusProtocol::WriteReg::BufferPumpTurns},
-        {"H2SO4 溶液 [201]",   ModbusProtocol::WriteReg::H2SO4PumpTurns},
-        {"NaF 溶液 [202]",     ModbusProtocol::WriteReg::NaFPumpTurns},
-        {"NaCl 溶液 [203]",    ModbusProtocol::WriteReg::NaClPumpTurns}
-    };
-
-    for (int i = 0; i < plungerPumps.size(); ++i) {
-        auto *pLbl = new QLabel(plungerPumps[i].name);
-        pLbl->setStyleSheet("font-weight: bold; color: #00897B;");
-        auto *pInitBtn = makeSmallBtn("复位 [0xFFFF]");
-        auto *turnsSpin = new QSpinBox();
-        turnsSpin->setRange(1, 100);
-        turnsSpin->setValue(1);
-        turnsSpin->setSuffix(" 圈");
-        turnsSpin->setFixedWidth(90);
-        auto *runBtn = makeSmallBtn("▶ 启动", "PrimaryBtn");
-        auto *resetSig = new QLabel();
-        setSignalBadge(resetSig, "复位信号: 已复位", true);
-
-        const quint16 regAddr = plungerPumps[i].regAddr;
-        const QString pName = plungerPumps[i].name;
-        connect(pInitBtn, &QPushButton::clicked, [this, regAddr, pName, resetSig, setSignalBadge]() {
-            setSignalBadge(resetSig, "复位信号: 已复位", true);
-            writeModbusReg(regAddr, ModbusProtocol::WriteReg::PumpResetValue,
-                           QString("%1 发送复位指令 0xFFFF").arg(pName));
-        });
-        connect(runBtn, &QPushButton::clicked, [this, regAddr, pName, turnsSpin, resetSig, setSignalBadge]() {
-            setSignalBadge(resetSig, "复位信号: 运行中(未复位)", false);
-            const quint16 turns = static_cast<quint16>(turnsSpin->value());
-            writeModbusReg(regAddr, turns,
-                           QString("%1 启动 %2 圈 (%3 μL)").arg(pName).arg(turns).arg(turns * 200));
-        });
-        resetCallbacks.append([resetSig, setSignalBadge]() {
-            setSignalBadge(resetSig, "复位信号: 已复位", true);
-        });
-
-        pdGrid->addWidget(pLbl, i, 0);
-        pdGrid->addWidget(pInitBtn, i, 1);
-        pdGrid->addWidget(turnsSpin, i, 2);
-        pdGrid->addWidget(runBtn, i, 3);
-        pdGrid->addWidget(resetSig, i, 4);
-    }
-    pdGrid->setColumnStretch(5, 1);
-    pdLayout->addLayout(pdGrid);
-    pdLayout->addStretch();
-
-    titraRow->addWidget(titraCtrlCard, 1);
-    titraRow->addWidget(plungerDbgCard, 1);
-    contentLayout->addLayout(titraRow);
-
-    // =========================================================================
-    // 第三部分：硬件调试日志
-    // =========================================================================
-    auto *dbgLogCard = new QFrame();
-    dbgLogCard->setObjectName("CardFrame");
-    auto *dlLayout = new QVBoxLayout(dbgLogCard);
-    dlLayout->setContentsMargins(14, 10, 14, 10);
-    dlLayout->setSpacing(6);
-
-    auto *dlHeader = new QHBoxLayout();
-    auto *dlTitle = new QLabel("📜 硬件调试指令与信号反馈日志");
-    dlTitle->setStyleSheet("font-size: 13px; font-weight: bold; color: #37474F;");
-    auto *dlClearBtn = makeSmallBtn("清空日志");
-    dlHeader->addWidget(dlTitle);
-    dlHeader->addStretch();
-    dlHeader->addWidget(dlClearBtn);
-    dlLayout->addLayout(dlHeader);
-
-    m_debugLogEdit = new QPlainTextEdit();
-    m_debugLogEdit->setReadOnly(true);
-    m_debugLogEdit->setMinimumHeight(110);
-    m_debugLogEdit->setMaximumHeight(140);
-    m_debugLogEdit->setStyleSheet("background-color: #FAFBFC; border: 1px solid #E4E7ED; border-radius: 5px; "
-                                  "font-family: Menlo, Monaco, monospace; font-size: 12px; color: #37474F;");
-    dlLayout->addWidget(m_debugLogEdit);
-    connect(dlClearBtn, &QPushButton::clicked, m_debugLogEdit, &QPlainTextEdit::clear);
-
-    contentLayout->addWidget(dbgLogCard);
-
-    connect(refreshSigBtn, &QPushButton::clicked, [this]() {
-        if (m_client && m_client->isConnected()) {
-            m_client->pollHoldingRegisters();
-            if (m_debugLogEdit) {
-                const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
-                m_debugLogEdit->appendPlainText(QString("[%1] [Modbus] 已触发保持寄存器 100–125 立即刷新").arg(ts));
-            }
+    // 2. 夹爪 GRP1：单击直接切换开/合
+    if (nodeId == "GRP1") {
+        m_simGripperOpen = !m_simGripperOpen;
+        if (m_simGripperOpen) {
+            m_hydroView->updateNode("GRP1", "已打开", SchematicNodeState::On);
+            sendDebugCommand("GRIPPER_OPEN", "夹爪打开");
         } else {
-            sendDebugCommand("QUERY_ALL_SIGNALS", "刷新所有限位开关、传感器与柱塞泵复位信号");
+            m_hydroView->updateNode("GRP1", "已夹紧", SchematicNodeState::Warn);
+            sendDebugCommand("GRIPPER_CLOSE", "夹爪闭合");
         }
-    });
-    connect(stopAllBtn, &QPushButton::clicked, [this, resetCallbacks]() {
-        for (const auto &cb : resetCallbacks) cb();
-        if (m_client && m_client->isConnected()) {
-            m_client->clearAllValveStates();
-            m_client->writeSingleRegister(ModbusProtocol::WriteReg::SyringeCmd, 4);
-            m_client->writeSingleRegister(ModbusProtocol::WriteReg::HeatingEnable, 0);
-        }
-        sendDebugCommand("EMERGENCY_STOP_AND_RESET", "已关闭 209 全部阀态、暂停注射泵、停止升温并复位界面状态");
-    });
+        m_inspTitleLabel->setText("GRP1 夹爪");
+        m_inspSubLabel->setText("进样机械夹爪控制");
+        m_inspStack->setCurrentIndex(3);
+        return;
+    }
 
-    scrollArea->setWidget(scrollContent);
-    rootPageLayout->addWidget(scrollArea, 1);
+    // 3. 步进电机 / 推水蠕动泵
+    for (const auto &m : motorMetas()) {
+        if (m.nodeId == nodeId) {
+            m_activeMotorNodeId = nodeId;
+            m_inspTitleLabel->setText(m.tag);
+            m_inspSubLabel->setText(m.fullName);
+            m_motorSpeedSpin->setRange(m.spdMin, m.spdMax);
+            m_motorSpeedSpin->setValue(m.spdDefault);
+
+            if (m.initBit118 != 0) {
+                const bool initOn = (m_lastTelemetry.motorPosWord & m.initBit118) != 0;
+                const bool inpOn  = (m_lastTelemetry.motorPosWord & m.inpBit118) != 0;
+                m_motorStatusLabel->setText(QString("原点/打开限位: %1\n到位/关闭限位: %2")
+                                                .arg(initOn ? "触发" : "未触发",
+                                                     inpOn ? "触发" : "未触发"));
+            } else {
+                m_motorStatusLabel->setText("步进蠕动泵（无位置限位信号）");
+            }
+            m_inspStack->setCurrentIndex(2);
+            return;
+        }
+    }
+
+    // 4. 比例阀 FPV1 / FPV2
+    if (nodeId == "FPV1" || nodeId == "FPV2") {
+        m_activeFlowNodeId = nodeId;
+        const bool isO2 = (nodeId == "FPV1");
+        m_inspTitleLabel->setText(isO2 ? "FPV1 氧气比例阀" : "FPV2 载气比例阀");
+        m_inspSubLabel->setText(isO2 ? "Reg 243–244 (float, mL/min)" : "Reg 245–246 (float, mL/min)");
+        const double curFlow = isO2 ? m_lastTelemetry.o2FlowMlMin : m_lastTelemetry.carrierFlowMlMin;
+        m_flowLiveLabel->setText(QString("当前实测流量: %1 mL/min").arg(curFlow, 0, 'f', 1));
+        m_inspStack->setCurrentIndex(4);
+        return;
+    }
+
+    // 5. 高温炉 FT1
+    if (nodeId == "FT1") {
+        m_inspTitleLabel->setText("FT1 高温炉温控");
+        m_inspSubLabel->setText("当前炉温 [115–116] & 手动占空比/升温 [230–232]");
+        m_ft1LiveLabel->setText(QString("当前炉温: %1 ℃ | 占空比: %2%")
+                                    .arg(m_lastTelemetry.furnaceTempC, 0, 'f', 1)
+                                    .arg(m_lastTelemetry.heatDutyPct));
+        m_inspStack->setCurrentIndex(5);
+        return;
+    }
+
+    // 6. 制冷器 TEC1
+    if (nodeId == "TEC1") {
+        m_inspTitleLabel->setText("TEC1 半导体制冷器");
+        m_inspSubLabel->setText("冷凝目标温度设置 [Reg 247–248]");
+        m_tec1LiveLabel->setText(QString("当前冷凝温度: %1 ℃").arg(m_lastTelemetry.condenserTempC, 0, 'f', 1));
+        m_inspStack->setCurrentIndex(6);
+        return;
+    }
+
+    // 7. 四路柱塞泵 PLP1–PLP4
+    for (const auto &pm : plungerMetas()) {
+        if (pm.nodeId == nodeId) {
+            m_activePlungerNodeId = nodeId;
+            m_inspTitleLabel->setText(pm.tag);
+            m_inspSubLabel->setText(pm.fullName);
+            const bool isInit = (m_lastTelemetry.signalWord & pm.initBit106) != 0;
+            const bool isRun  = (m_lastTelemetry.signalWord & pm.runBit106) != 0;
+            m_plungerStatusLabel->setText(QString("复位信号 [106]: %1\n运行状态 [106]: %2")
+                                              .arg(isInit ? "已复位" : "未复位",
+                                                   isRun ? "运行中" : "空闲"));
+            m_inspStack->setCurrentIndex(7);
+            return;
+        }
+    }
+
+    // 8. AgNO3 注射泵 SP1
+    if (nodeId == "SP1") {
+        m_inspTitleLabel->setText("SP1 AgNO3 注射泵");
+        m_inspSubLabel->setText("初始化/抽满/查询 [210] & 推进/抽取 [211/212]");
+        m_syrLiveLabel->setText(QString("当前活塞位置 [108]: %1 步").arg(m_lastTelemetry.syringeSteps));
+        m_inspStack->setCurrentIndex(8);
+        return;
+    }
+
+    // 9. 定容控制 LS1 / PP2
+    if (nodeId == "LS1" || nodeId == "PP2") {
+        m_inspTitleLabel->setText(nodeId == "LS1" ? "LS1 定容超声波传感器" : "PP2 定容蠕动泵");
+        m_inspSubLabel->setText("定容泵速 [204] / 启停 [207] / 状态 [109]");
+        m_fixedVolLiveLabel->setText(QString("定容超声 [109]: %1")
+                                         .arg(m_lastTelemetry.fixedVolDone ? "定容完成 (1)" : "未到液位 (0)"));
+        m_inspStack->setCurrentIndex(9);
+        return;
+    }
+
+    // 10. 搅拌电机 BLDC1
+    if (nodeId == "BLDC1") {
+        m_inspTitleLabel->setText("BLDC1 搅拌电机");
+        m_inspSubLabel->setText("转速设定 [205] & 实时转速 [107]");
+        m_stirLiveLabel->setText(QString("当前转速 [107]: %1 rpm").arg(m_lastTelemetry.stirrerRpm));
+        m_inspStack->setCurrentIndex(10);
+        return;
+    }
+
+    // 11. 电极切换 ELECTRODE
+    if (nodeId == "ELECTRODE") {
+        m_inspTitleLabel->setText("F / Cl 离子电极切换");
+        m_inspSubLabel->setText("电极继电器切换 [Reg 208] & 实时电位 [101/103]");
+        m_elecLiveLabel->setText(QString("F电极: %1 mV\nCl电极: %2 mV")
+                                     .arg(m_lastTelemetry.fVoltageMv, 0, 'f', 2)
+                                     .arg(m_lastTelemetry.clVoltageMv, 0, 'f', 2));
+        m_inspStack->setCurrentIndex(11);
+        return;
+    }
+
+    // 12. 只读传感器 (PT1, PT100_1, MFM1, MFM2, LS2-LS5)
+    m_inspTitleLabel->setText(nodeId + " 传感器");
+    m_inspSubLabel->setText("只读遥测信号（由下位机定时上报）");
+    QString detail;
+    if (nodeId == "PT1") {
+        detail = QString("氧气压力 [Reg 120–121]:\n%1 kPa").arg(m_lastTelemetry.o2PressureKpa, 0, 'f', 2);
+    } else if (nodeId == "PT100_1") {
+        detail = QString("冷凝温度 [Reg 122–123]:\n%1 ℃").arg(m_lastTelemetry.condenserTempC, 0, 'f', 1);
+    } else if (nodeId == "MFM1") {
+        detail = QString("氧气流量 [Reg 124–125]:\n%1 mL/min").arg(m_lastTelemetry.o2FlowMlMin, 0, 'f', 1);
+    } else if (nodeId == "MFM2") {
+        detail = QString("载气流量 [Reg 126–127]:\n%1 mL/min").arg(m_lastTelemetry.carrierFlowMlMin, 0, 'f', 1);
+    } else if (nodeId == "LS2") {
+        detail = QString("滴定通道水位 [106.b4]: %1").arg((m_lastTelemetry.signalWord & ModbusProtocol::Reg106Bit::TitrationWater) ? "有水" : "无水");
+    } else if (nodeId == "LS3") {
+        detail = QString("水蒸气通道水位 [106.b5]: %1").arg((m_lastTelemetry.signalWord & ModbusProtocol::Reg106Bit::SteamWater) ? "有水" : "无水");
+    } else if (nodeId == "LS4") {
+        detail = QString("水解通道水位 [106.b6]: %1").arg((m_lastTelemetry.signalWord & ModbusProtocol::Reg106Bit::HydroWater) ? "有水" : "无水");
+    } else if (nodeId == "LS5") {
+        detail = QString("冷凝通道水位 [106.b7]: %1").arg((m_lastTelemetry.signalWord & ModbusProtocol::Reg106Bit::CondenserWater) ? "有水" : "无水");
+    }
+    m_sensorLiveLabel->setText(detail);
+    m_inspStack->setCurrentIndex(12);
+}
+
+void DebugPage::refreshValveNodeDisplay(const QString &nodeId, quint16 bitMask) {
+    const quint16 curState = (m_client && m_client->isConnected())
+                                 ? m_client->cachedValveState()
+                                 : m_simValveState209;
+    const bool isOn = (curState & bitMask) != 0;
+
+    for (const auto &v : hydroValveMetas()) {
+        if (v.nodeId == nodeId) {
+            if (v.isThreeWay) {
+                m_hydroView->updateNode(nodeId, isOn ? "2号杯" : "1号杯",
+                                        isOn ? SchematicNodeState::Warn : SchematicNodeState::On);
+            } else {
+                m_hydroView->updateNode(nodeId, isOn ? "开启" : "关闭",
+                                        isOn ? SchematicNodeState::On : SchematicNodeState::Off);
+            }
+            return;
+        }
+    }
+    for (const auto &v : titraValveMetas()) {
+        if (v.nodeId == nodeId) {
+            m_titraView->updateNode(nodeId, isOn ? "开启" : "关闭",
+                                    isOn ? SchematicNodeState::On : SchematicNodeState::Off);
+            return;
+        }
+    }
+}
+
+void DebugPage::updateTelemetry(const ModbusTelemetry &telemetry) {
+    m_lastTelemetry = telemetry;
+
+    // 顶部寄存器状态徽章
+    m_reg106Label->setText(QString("106: 0x%1").arg(telemetry.signalWord, 4, 16, QChar('0')).toUpper());
+    m_reg118Label->setText(QString("118: 0x%1").arg(telemetry.motorPosWord, 4, 16, QChar('0')).toUpper());
+    const quint16 v209 = (m_client && m_client->isConnected()) ? m_client->cachedValveState() : m_simValveState209;
+    m_reg209Label->setText(QString("209: 0x%1").arg(v209, 4, 16, QChar('0')).toUpper());
+
+    // 刷新水解模块原理图传感器与水位
+    m_hydroView->updateNode("PT100_1", QString("%1 ℃").arg(telemetry.condenserTempC, 0, 'f', 1), SchematicNodeState::Info);
+    m_hydroView->updateNode("FT1", QString("%1℃ %2%").arg(telemetry.furnaceTempC, 0, 'f', 1).arg(telemetry.heatDutyPct),
+                            telemetry.heatDutyPct > 0 ? SchematicNodeState::Warn : SchematicNodeState::Info);
+    m_hydroView->updateNode("PT1", QString("%1 kPa").arg(telemetry.o2PressureKpa, 0, 'f', 1), SchematicNodeState::Info);
+    m_hydroView->updateNode("MFM1", QString("%1 mL/m").arg(telemetry.o2FlowMlMin, 0, 'f', 1), SchematicNodeState::Info);
+    m_hydroView->updateNode("MFM2", QString("%1 mL/m").arg(telemetry.carrierFlowMlMin, 0, 'f', 1), SchematicNodeState::Info);
+
+    auto updateWater = [](SchematicView *view, const QString &id, bool hasWater) {
+        view->updateNode(id, hasWater ? "有水" : "无水",
+                         hasWater ? SchematicNodeState::On : SchematicNodeState::Off);
+    };
+    updateWater(m_hydroView, "LS3", (telemetry.signalWord & ModbusProtocol::Reg106Bit::SteamWater) != 0);
+    updateWater(m_hydroView, "LS4", (telemetry.signalWord & ModbusProtocol::Reg106Bit::HydroWater) != 0);
+    updateWater(m_hydroView, "LS5", (telemetry.signalWord & ModbusProtocol::Reg106Bit::CondenserWater) != 0);
+    updateWater(m_titraView, "LS2", (telemetry.signalWord & ModbusProtocol::Reg106Bit::TitrationWater) != 0);
+
+    // 刷新电机限位信号 (Reg 118)
+    for (const auto &m : motorMetas()) {
+        if (m.initBit118 == 0) continue;
+        const bool initOn = (telemetry.motorPosWord & m.initBit118) != 0;
+        const bool inpOn  = (telemetry.motorPosWord & m.inpBit118) != 0;
+        if (initOn) {
+            m_hydroView->updateNode(m.nodeId, m.isLidMotor ? "已打开" : "原点", SchematicNodeState::On);
+        } else if (inpOn) {
+            m_hydroView->updateNode(m.nodeId, m.isLidMotor ? "已关闭" : "到位", SchematicNodeState::Warn);
+        } else {
+            m_hydroView->updateNode(m.nodeId, "中间/待机", SchematicNodeState::Off);
+        }
+    }
+
+    // 刷新滴定模块柱塞泵、注射泵、定容、搅拌与电极
+    for (const auto &pm : plungerMetas()) {
+        const bool isInit = (telemetry.signalWord & pm.initBit106) != 0;
+        const bool isRun  = (telemetry.signalWord & pm.runBit106) != 0;
+        if (isRun) m_titraView->updateNode(pm.nodeId, "运行中", SchematicNodeState::Warn);
+        else if (isInit) m_titraView->updateNode(pm.nodeId, "已复位", SchematicNodeState::On);
+        else m_titraView->updateNode(pm.nodeId, "未复位", SchematicNodeState::Off);
+    }
+
+    m_titraView->updateNode("SP1", QString("%1 步").arg(telemetry.syringeSteps), SchematicNodeState::Info);
+    m_titraView->updateNode("BLDC1", QString("%1 rpm").arg(telemetry.stirrerRpm),
+                            telemetry.stirrerRpm > 0 ? SchematicNodeState::On : SchematicNodeState::Off);
+    m_titraView->updateNode("LS1", telemetry.fixedVolDone ? "定容完成" : "未到液位",
+                            telemetry.fixedVolDone ? SchematicNodeState::On : SchematicNodeState::Off);
+
+    if (m_selectedElectrode == 1) {
+        m_titraView->updateNode("ELECTRODE", QString("F:%1mV").arg(telemetry.fVoltageMv, 0, 'f', 1), SchematicNodeState::On);
+    } else if (m_selectedElectrode == 2) {
+        m_titraView->updateNode("ELECTRODE", QString("Cl:%1mV").arg(telemetry.clVoltageMv, 0, 'f', 1), SchematicNodeState::Warn);
+    }
+
+    // 若已连接，同步刷新全部阀态显示
+    if (m_client && m_client->isConnected()) {
+        for (const auto &v : hydroValveMetas()) refreshValveNodeDisplay(v.nodeId, v.bitMask);
+        for (const auto &v : titraValveMetas()) refreshValveNodeDisplay(v.nodeId, v.bitMask);
+    }
 }
 
 void DebugPage::writeModbusReg(quint16 regAddr, quint16 value, const QString &desc) {
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
     if (m_client && m_client->writeSingleRegister(regAddr, value)) {
-        const QString line = QString("[%1] [Modbus FC06] Reg %2 = %3 (0x%4)  | %5")
-                                 .arg(ts).arg(regAddr).arg(value)
-                                 .arg(value, 4, 16, QChar('0')).toUpper()
-                                 .arg(desc);
-        if (m_debugLogEdit) m_debugLogEdit->appendPlainText(line);
+        appendLog(QString("[%1] [Modbus FC06] Reg %2 = %3 (0x%4)  | %5")
+                      .arg(ts).arg(regAddr).arg(value)
+                      .arg(value, 4, 16, QChar('0')).toUpper().arg(desc));
         emit commLogRequested(QString("Modbus 下发 Reg %1=%2 (%3)").arg(regAddr).arg(value).arg(desc));
     } else {
-        if (m_debugLogEdit) {
-            m_debugLogEdit->appendPlainText(QString("[%1] [模拟执行] Reg %2 = %3  | %4")
-                                                .arg(ts).arg(regAddr).arg(value).arg(desc));
-        }
+        appendLog(QString("[%1] [模拟执行] Reg %2 = %3  | %4").arg(ts).arg(regAddr).arg(value).arg(desc));
+    }
+}
+
+void DebugPage::writeModbusFloatReg(quint16 regAddr, float value, const QString &desc) {
+    const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
+    if (m_client && m_client->writeFloatRegister(regAddr, value)) {
+        appendLog(QString("[%1] [Modbus FC10] Reg %2–%3 = %4  | %5")
+                      .arg(ts).arg(regAddr).arg(regAddr + 1)
+                      .arg(value, 0, 'f', 2).arg(desc));
+        emit commLogRequested(QString("Modbus 下发 float Reg %1=%2 (%3)").arg(regAddr).arg(value, 0, 'f', 2).arg(desc));
+    } else {
+        appendLog(QString("[%1] [模拟执行] float Reg %2 = %3  | %4")
+                      .arg(ts).arg(regAddr).arg(value, 0, 'f', 2).arg(desc));
     }
 }
 
 void DebugPage::writeModbusValveBit(quint16 bitMask, bool open, const QString &desc) {
+    if (open) m_simValveState209 |= bitMask;
+    else      m_simValveState209 &= ~bitMask;
+
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
     if (m_client && m_client->setValveStateBit(bitMask, open)) {
         const quint16 val = m_client->cachedValveState();
-        const QString line = QString("[%1] [Modbus FC06] Reg 209 = 0x%2  | %3")
-                                 .arg(ts).arg(val, 4, 16, QChar('0')).toUpper().arg(desc);
-        if (m_debugLogEdit) m_debugLogEdit->appendPlainText(line);
+        m_simValveState209 = val;
+        m_reg209Label->setText(QString("209: 0x%1").arg(val, 4, 16, QChar('0')).toUpper());
+        appendLog(QString("[%1] [Modbus FC06] Reg 209 = 0x%2  | %3")
+                      .arg(ts).arg(val, 4, 16, QChar('0')).toUpper().arg(desc));
         emit commLogRequested(QString("Modbus 阀态 Reg 209=0x%1 (%2)")
                                   .arg(val, 4, 16, QChar('0')).toUpper().arg(desc));
     } else {
-        if (m_debugLogEdit) {
-            m_debugLogEdit->appendPlainText(QString("[%1] [模拟执行] Reg 209 (%2)  | %3")
-                                                .arg(ts, open ? "置1" : "清0", desc));
-        }
+        m_reg209Label->setText(QString("209: 0x%1").arg(m_simValveState209, 4, 16, QChar('0')).toUpper());
+        appendLog(QString("[%1] [模拟执行] Reg 209 = 0x%2 (%3)  | %4")
+                      .arg(ts)
+                      .arg(m_simValveState209, 4, 16, QChar('0')).toUpper()
+                      .arg(open ? "置1" : "清0").arg(desc));
     }
 }
 
 void DebugPage::sendDebugCommand(const QString &cmd, const QString &desc) {
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
     if (m_client && m_client->sendRawText((cmd + "\r\n").toUtf8())) {
-        if (m_debugLogEdit) {
-            m_debugLogEdit->appendPlainText(QString("[%1] [实机下发] %2  (%3)").arg(ts, desc, cmd));
-        }
+        appendLog(QString("[%1] [实机下发] %2  (%3)").arg(ts, desc, cmd));
         emit commLogRequested(QString("硬件调试下发 -> %1").arg(cmd));
     } else {
-        if (m_debugLogEdit) {
-            m_debugLogEdit->appendPlainText(QString("[%1] [模拟执行] %2  (%3)").arg(ts, desc, cmd));
-        }
+        appendLog(QString("[%1] [模拟执行] %2  (%3)").arg(ts, desc, cmd));
     }
 }
 
-void DebugPage::updateTelemetry(const ModbusTelemetry &telemetry) {
-    if (m_reg106Label) {
-        m_reg106Label->setText(QString("信号字 [106]: 0x%1")
-                                   .arg(telemetry.signalWord, 4, 16, QChar('0')).toUpper());
-    }
-    if (m_ultraSigLabel) {
-        // 综合 109（定容完毕）与 106 bit5（超声波传感器执行信号）
-        const bool ultraActive = (telemetry.fixedVolDone != 0) ||
-                                 ((telemetry.signalWord & ModbusProtocol::Reg106Bit::Ultrasonic) != 0);
-        if (ultraActive) {
-            m_ultraSigLabel->setText(QString("已到达/触发 [109=%1]").arg(telemetry.fixedVolDone));
-            m_ultraSigLabel->setStyleSheet("background-color: #E8F5E9; color: #2E7D32; border: 1px solid #81C784; "
-                                           "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
-        } else {
-            m_ultraSigLabel->setText("未到液位 [109=0]");
-            m_ultraSigLabel->setStyleSheet("background-color: #ECEFF1; color: #546E7A; border: 1px solid #CFD8DC; "
-                                           "border-radius: 9px; padding: 2px 8px; font-size: 11px;");
-        }
+void DebugPage::appendLog(const QString &line) {
+    if (m_debugLogEdit) {
+        m_debugLogEdit->appendPlainText(line);
     }
 }

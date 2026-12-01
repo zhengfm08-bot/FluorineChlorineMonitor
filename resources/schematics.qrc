@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/schematics">
+        <file alias="hydro_module.png">schematics/hydro_module.png</file>
+        <file alias="titration_module.png">schematics/titration_module.png</file>
+    </qresource>
+</RCC>

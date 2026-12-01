@@ -120,6 +120,8 @@ private:
     QSpinBox *m_dynLargeStepSpin = nullptr;
     QSpinBox *m_dynSmallStepSpin = nullptr;
     QDoubleSpinBox *m_dynThresholdSpin = nullptr;
+    QDoubleSpinBox *m_adaptTargetDeltaSpin = nullptr;
+    QDoubleSpinBox *m_adaptFloorDeltaSpin = nullptr;
     QSpinBox *m_stabWindowSpin = nullptr;
     QDoubleSpinBox *m_stabDeltaSpin = nullptr;
     QLineEdit *m_fkNaFSeqEdit = nullptr;

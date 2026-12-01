@@ -33,10 +33,13 @@ set(PROJECT_SOURCES
     src/ui/pages/ParamsPage.cpp
     src/ui/pages/DebugPage.h
     src/ui/pages/DebugPage.cpp
+    src/ui/pages/SchematicView.h
+    src/ui/pages/SchematicView.cpp
     src/ui/pages/StandardsMethodsPage.h
     src/ui/pages/StandardsMethodsPage.cpp
     src/workflow/TitrationWorkflow.h
     src/workflow/TitrationWorkflow.cpp
+    resources/schematics.qrc
 )
 
 # 添加可执行文件

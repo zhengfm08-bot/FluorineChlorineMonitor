@@ -52,8 +52,9 @@ enum TableCol {
  * @brief 硝酸银滴定模式（对应《氟氯测试流程.docx》1.7 & 2.7）
  */
 enum class TitrationMode {
-    FixedSteps = 0,  ///< 固定步数滴定：每次推进固定步数
-    Dynamic          ///< 动态滴定：初始<230mV用大步数，随一阶微分增大改用小步数
+    FixedSteps = 0,     ///< 固定步数滴定：每次推进固定步数
+    Dynamic,            ///< 传统动态滴定：初始<230mV用大步数，随一阶微分增大改用小步数
+    AdaptivePotential   ///< 自适应动态滴定：E0自动分档 + 恒电位增量(ΔE_target)反馈 + 相对峰值回落判定
 };
 
 /**
@@ -81,6 +82,9 @@ struct TitrationConfig {
     int dynamicLargeSteps = 240;     ///< 动态滴定大步数（电压 < 阈值时）
     int dynamicSmallSteps = 40;      ///< 动态滴定小步数（一阶微商增大后）
     double dynamicThresholdMv = 230.0; ///< 动态滴定大/小步切换初始电压阈值 (mV)
+    double adaptiveTargetDeltaMv = 5.0; ///< 自适应动态滴定：期望单步电位跳变 ΔE_target (mV)
+    double adaptiveFloorDeltaMv = 0.5;  ///< 自适应动态滴定：防除零/防暴走电位下限 ΔE_floor (mV)
+    int adaptiveMinSteps = 12;       ///< 自适应动态滴定：单次最小步数（3 的倍数且不低于 12 步）
     int stabilityWindowSec = 5;      ///< 电位稳定观察窗口 (s)，默认 5 s
     double stabilityMaxDeltaMv = 0.1;///< 电位稳定波动阈值 (mV)，默认 < 0.1 mV
 

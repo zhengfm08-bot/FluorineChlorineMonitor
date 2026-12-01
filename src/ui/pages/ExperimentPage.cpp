@@ -700,6 +700,15 @@ void ExperimentPage::updateTelemetry(int sampleTick, const ModbusTelemetry &tele
                                         .arg(telemetry.furnaceTempC, 0, 'f', 1)
                                         .arg(telemetry.heatDutyPct));
     }
+    if (m_o2FlowLabel) {
+        m_o2FlowLabel->setText(QString("💨 氧气流量: <b>%1 mL/min (%2 kPa)</b>")
+                                   .arg(telemetry.o2FlowMlMin, 0, 'f', 1)
+                                   .arg(telemetry.o2PressureKpa, 0, 'f', 1));
+    }
+    if (m_carrierFlowLabel) {
+        m_carrierFlowLabel->setText(QString("🌬️ 载气流量: <b>%1 mL/min</b>")
+                                        .arg(telemetry.carrierFlowMlMin, 0, 'f', 1));
+    }
     if (m_isRunning && m_fVoltageSeries && m_clVoltageSeries && (!m_simTimer || !m_simTimer->isActive())) {
         m_fVoltageSeries->append(sampleTick, telemetry.fVoltageMv);
         m_clVoltageSeries->append(pumpVol, telemetry.clVoltageMv);

@@ -224,10 +224,11 @@ void ModbusClient::onSocketReadyRead() {
         const quint8 fc = static_cast<quint8>(frame[7]);
         if (fc == 0x03 && frame.size() >= 9) {
             const quint8 byteCount = static_cast<quint8>(frame[8]);
-            if (frame.size() >= 9 + byteCount && byteCount == 52) {
+            constexpr int expectedCount = ModbusProtocol::ReadReg::PollCount;
+            if (frame.size() >= 9 + byteCount && byteCount == expectedCount * 2) {
                 QVector<quint16> regs;
-                regs.reserve(26);
-                for (int i = 0; i < 26; ++i) {
+                regs.reserve(expectedCount);
+                for (int i = 0; i < expectedCount; ++i) {
                     const quint16 hi = static_cast<quint8>(frame[9 + i * 2]);
                     const quint16 lo = static_cast<quint8>(frame[10 + i * 2]);
                     regs.append((hi << 8) | lo);
@@ -245,18 +246,23 @@ void ModbusClient::onSocketReadyRead() {
 }
 
 void ModbusClient::parseHoldingRegisters(const QVector<quint16> &regs) {
-    if (regs.size() < 26) return;
+    if (regs.size() < ModbusProtocol::ReadReg::PollCount) return;
 
     ModbusTelemetry telemetry;
-    telemetry.heartbeat    = regs[0];                                            // Reg 100: 心跳
-    telemetry.fVoltageMv   = static_cast<double>(decodeModbusFloat(regs[1], regs[2]));   // Reg 101–102: F电极 mV
-    telemetry.clVoltageMv  = static_cast<double>(decodeModbusFloat(regs[3], regs[4]));   // Reg 103–104: Cl电极 mV
-    telemetry.signalWord   = regs[6];                                            // Reg 106: 状态信号字
-    telemetry.stirrerRpm   = regs[7];                                            // Reg 107: 搅拌转速
-    telemetry.syringeSteps = regs[8];                                            // Reg 108: 注射泵步数
-    telemetry.fixedVolDone = regs[9];                                            // Reg 109: 定容完成标志
-    telemetry.furnaceTempC = static_cast<double>(decodeModbusFloat(regs[15], regs[16])); // Reg 115–116: 炉温 ℃
-    telemetry.heatDutyPct  = regs[17];                                           // Reg 117: 加热占空比 %
+    telemetry.heartbeat        = regs[0];                                            // Reg 100: 心跳
+    telemetry.fVoltageMv       = static_cast<double>(decodeModbusFloat(regs[1], regs[2]));   // Reg 101–102: F电极 mV
+    telemetry.clVoltageMv      = static_cast<double>(decodeModbusFloat(regs[3], regs[4]));   // Reg 103–104: Cl电极 mV
+    telemetry.signalWord       = regs[6];                                            // Reg 106: 泵及水位信号字
+    telemetry.stirrerRpm       = regs[7];                                            // Reg 107: 搅拌转速
+    telemetry.syringeSteps     = regs[8];                                            // Reg 108: 注射泵步数
+    telemetry.fixedVolDone     = regs[9];                                            // Reg 109: 定容完成标志
+    telemetry.furnaceTempC     = static_cast<double>(decodeModbusFloat(regs[15], regs[16])); // Reg 115–116: 炉温 ℃
+    telemetry.heatDutyPct      = regs[17];                                           // Reg 117: 加热占空比 %
+    telemetry.motorPosWord     = regs[18];                                           // Reg 118: 电机位置信号字
+    telemetry.o2PressureKpa    = static_cast<double>(decodeModbusFloat(regs[20], regs[21])); // Reg 120–121: 氧气压力 kPa
+    telemetry.condenserTempC   = static_cast<double>(decodeModbusFloat(regs[22], regs[23])); // Reg 122–123: 冷凝温度 ℃
+    telemetry.o2FlowMlMin      = static_cast<double>(decodeModbusFloat(regs[24], regs[25])); // Reg 124–125: 氧气流量 mL/min
+    telemetry.carrierFlowMlMin = static_cast<double>(decodeModbusFloat(regs[26], regs[27])); // Reg 126–127: 载气流量 mL/min
 
     emit telemetryUpdated(telemetry);
 }
