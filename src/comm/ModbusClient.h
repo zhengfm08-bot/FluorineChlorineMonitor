@@ -77,8 +77,11 @@ public:
     /// 写 IEEE 754 单精度浮点数到连续两个保持寄存器 (FC 0x10)
     bool writeFloatRegister(quint16 startAddr, float value);
 
-    /// 按位更新寄存器 209（阀态：bit7 排废阀, bit8 真空泵, bit9 夹管阀）并下发
+    /// 按位更新寄存器 209（阀态）并下发
     bool setValveStateBit(quint16 bitMask, bool open);
+
+    /// 批量设置寄存器 209（所有阀与泵的联动状态字）并一次性下发 (FC 0x06)
+    bool setValveStateWord(quint16 stateWord);
 
     /// 复位寄存器 209 所有阀态位为 0 并下发
     bool clearAllValveStates();
@@ -95,11 +98,11 @@ public:
     /// 组装 Modbus TCP 写多个寄存器报文 (FC 0x10)
     static QByteArray buildWriteMultipleRegs(quint16 transId, quint8 unitId, quint16 startAddr, const QVector<quint16> &values);
 
-    /// 将两个 16 位寄存器（高字在前）解码为 IEEE 754 单精度浮点数
-    static float decodeModbusFloat(quint16 hiReg, quint16 loReg);
+    /// 将两个连续 16 位寄存器（Little-endian byte swap / CDAB：reg0 为低字 CD，reg1 为高字 AB）解码为 IEEE 754 单精度浮点数
+    static float decodeModbusFloat(quint16 reg0, quint16 reg1);
 
-    /// 将 IEEE 754 单精度浮点数编码为两个 16 位寄存器（高字在前）
-    static void encodeModbusFloat(float val, quint16 &hiReg, quint16 &loReg);
+    /// 将 IEEE 754 单精度浮点数编码为两个连续 16 位寄存器（Little-endian byte swap / CDAB：reg0 为低字 CD，reg1 为高字 AB）
+    static void encodeModbusFloat(float val, quint16 &reg0, quint16 &reg1);
 
 signals:
     void connected();                                     ///< TCP 连接成功信号

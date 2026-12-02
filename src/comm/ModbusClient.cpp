@@ -81,9 +81,9 @@ bool ModbusClient::writeMultipleRegisters(quint16 startAddr, const QVector<quint
 }
 
 bool ModbusClient::writeFloatRegister(quint16 startAddr, float value) {
-    quint16 hiReg = 0, loReg = 0;
-    encodeModbusFloat(value, hiReg, loReg);
-    return writeMultipleRegisters(startAddr, {hiReg, loReg});
+    quint16 reg0 = 0, reg1 = 0;
+    encodeModbusFloat(value, reg0, reg1);
+    return writeMultipleRegisters(startAddr, {reg0, reg1});
 }
 
 bool ModbusClient::setValveStateBit(quint16 bitMask, bool open) {
@@ -92,6 +92,11 @@ bool ModbusClient::setValveStateBit(quint16 bitMask, bool open) {
     } else {
         m_valveState209 &= static_cast<quint16>(~bitMask);
     }
+    return writeSingleRegister(ModbusProtocol::WriteReg::ValveState, m_valveState209);
+}
+
+bool ModbusClient::setValveStateWord(quint16 stateWord) {
+    m_valveState209 = stateWord;
     return writeSingleRegister(ModbusProtocol::WriteReg::ValveState, m_valveState209);
 }
 
@@ -172,18 +177,20 @@ QByteArray ModbusClient::buildWriteMultipleRegs(quint16 transId, quint8 unitId, 
     return adu;
 }
 
-float ModbusClient::decodeModbusFloat(quint16 hiReg, quint16 loReg) {
-    const quint32 raw = (static_cast<quint32>(hiReg) << 16) | static_cast<quint32>(loReg);
+float ModbusClient::decodeModbusFloat(quint16 reg0, quint16 reg1) {
+    // Little-endian byte swap (CDAB): 第一个寄存器 reg0 为低16位 (CD)，第二个寄存器 reg1 为高16位 (AB)
+    const quint32 raw = (static_cast<quint32>(reg1) << 16) | static_cast<quint32>(reg0);
     float val = 0.0f;
     std::memcpy(&val, &raw, sizeof(float));
     return val;
 }
 
-void ModbusClient::encodeModbusFloat(float val, quint16 &hiReg, quint16 &loReg) {
+void ModbusClient::encodeModbusFloat(float val, quint16 &reg0, quint16 &reg1) {
+    // Little-endian byte swap (CDAB): 第一个寄存器 reg0 存低16位 (CD)，第二个寄存器 reg1 存高16位 (AB)
     quint32 raw = 0;
     std::memcpy(&raw, &val, sizeof(float));
-    hiReg = static_cast<quint16>((raw >> 16) & 0xFFFF);
-    loReg = static_cast<quint16>(raw & 0xFFFF);
+    reg0 = static_cast<quint16>(raw & 0xFFFF);
+    reg1 = static_cast<quint16>((raw >> 16) & 0xFFFF);
 }
 
 void ModbusClient::onSocketConnected() {

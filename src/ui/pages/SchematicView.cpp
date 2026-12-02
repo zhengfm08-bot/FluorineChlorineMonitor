@@ -99,6 +99,12 @@ void SchematicNodeItem::paint(QPainter *painter, const QStyleOptionGraphicsItem 
         textColor   = QColor("#0D47A1");
         dotColor    = QColor("#1976D2");
         break;
+    case SchematicNodeState::Pending:
+        bgColor     = QColor(243, 229, 245, 246);
+        borderColor = QColor("#8E24AA");
+        textColor   = QColor("#6A1B9A");
+        dotColor    = QColor("#8E24AA");
+        break;
     case SchematicNodeState::Off:
     default:
         bgColor     = QColor(244, 246, 249, 235);
