@@ -4,6 +4,7 @@
  */
 
 #include "StandardsMethodsPage.h"
+#include "ui/ChartAxisHelper.h"
 #include "db/DatabaseManager.h"
 
 #include <QDialog>
@@ -35,7 +36,7 @@ StandardsMethodsPage::StandardsMethodsPage(QWidget *parent)
     connect(m_chartModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &StandardsMethodsPage::onChartTypeChanged);
 
-    connect(m_fStdTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
+    connect(m_fStdTable, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
         if (m_isUpdatingTables || !item) return;
         const int row = item->row();
         auto *nameItem = m_fStdTable->item(row, 0);
@@ -47,9 +48,12 @@ StandardsMethodsPage::StandardsMethodsPage(QWidget *parent)
         if (dbId > 0 && ok) {
             DatabaseManager::instance().updateFluorineStandard(dbId, nameItem->text(), val);
         }
+        if (item->column() == 0) {
+            emit standardsChanged(standardNames());
+        }
     });
 
-    connect(m_clStdTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
+    connect(m_clStdTable, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
         if (m_isUpdatingTables || !item) return;
         const int row = item->row();
         auto *nameItem = m_clStdTable->item(row, 0);
@@ -61,22 +65,29 @@ StandardsMethodsPage::StandardsMethodsPage(QWidget *parent)
         if (dbId > 0 && ok) {
             DatabaseManager::instance().updateChlorineStandard(dbId, nameItem->text(), val);
         }
+        if (item->column() == 0) {
+            emit standardsChanged(standardNames());
+        }
     });
 
-    connect(m_methodTable, &QTableWidget::itemChanged, [this](QTableWidgetItem *item) {
+    connect(m_methodTable, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
         if (m_isUpdatingTables || !item) return;
         const int row = item->row();
         auto *nameItem = m_methodTable->item(row, 0);
-        if (!nameItem) return;
+        auto *c1 = m_methodTable->item(row, 1);
+        auto *c2 = m_methodTable->item(row, 2);
+        auto *c3 = m_methodTable->item(row, 3);
+        auto *c4 = m_methodTable->item(row, 4);
+        if (!nameItem || !c1 || !c2 || !c3 || !c4) return;
         const int dbId = nameItem->data(Qt::UserRole).toInt();
-        if (dbId > 0 && m_methodTable->item(row, 4)) {
+        if (dbId > 0) {
             DatabaseManager::instance().updateMethod(
                 dbId,
                 nameItem->text().trimmed(),
-                m_methodTable->item(row, 1)->text().toDouble(),
-                m_methodTable->item(row, 2)->text().toDouble(),
-                m_methodTable->item(row, 3)->text().toDouble(),
-                m_methodTable->item(row, 4)->text().toDouble());
+                c1->text().toDouble(),
+                c2->text().toDouble(),
+                c3->text().toDouble(),
+                c4->text().toDouble());
         }
         if (item->column() == 0) {
             emit methodsChanged(methodNames());
@@ -412,16 +423,42 @@ QStringList StandardsMethodsPage::methodNames() const {
     return list;
 }
 
+QStringList StandardsMethodsPage::standardNames() const {
+    QStringList list;
+    for (int r = 0; r < m_fStdTable->rowCount(); ++r) {
+        if (auto *it = m_fStdTable->item(r, 0)) {
+            const QString n = it->text().trimmed();
+            if (!n.isEmpty() && !list.contains(n)) {
+                list.append(n);
+            }
+        }
+    }
+    for (int r = 0; r < m_clStdTable->rowCount(); ++r) {
+        if (auto *it = m_clStdTable->item(r, 0)) {
+            const QString n = it->text().trimmed();
+            if (!n.isEmpty() && !list.contains(n)) {
+                list.append(n);
+            }
+        }
+    }
+    return list;
+}
+
 AnalysisMethodParams StandardsMethodsPage::methodParams(const QString &name) const {
     AnalysisMethodParams params;
     const QString target = name.trimmed();
     for (int r = 0; r < m_methodTable->rowCount(); ++r) {
-        if (m_methodTable->item(r, 0) && m_methodTable->item(r, 0)->text().trimmed() == target) {
+        auto *c0 = m_methodTable->item(r, 0);
+        auto *c1 = m_methodTable->item(r, 1);
+        auto *c2 = m_methodTable->item(r, 2);
+        auto *c3 = m_methodTable->item(r, 3);
+        auto *c4 = m_methodTable->item(r, 4);
+        if (c0 && c1 && c2 && c3 && c4 && c0->text().trimmed() == target) {
             params.name = target;
-            params.fSlope = m_methodTable->item(r, 1)->text().toDouble();
-            params.fIntercept = m_methodTable->item(r, 2)->text().toDouble();
-            params.clSlope = m_methodTable->item(r, 3)->text().toDouble();
-            params.clIntercept = m_methodTable->item(r, 4)->text().toDouble();
+            params.fSlope = c1->text().toDouble();
+            params.fIntercept = c2->text().toDouble();
+            params.clSlope = c3->text().toDouble();
+            params.clIntercept = c4->text().toDouble();
             params.valid = true;
             return params;
         }
@@ -551,6 +588,7 @@ void StandardsMethodsPage::onAddFluorineStandard() {
         m_isUpdatingTables = true;
         appendFluorineRow(name, trueSpin->value(), dbId);
         m_isUpdatingTables = false;
+        emit standardsChanged(standardNames());
     }
 }
 
@@ -567,6 +605,7 @@ void StandardsMethodsPage::onDeleteFluorineStandard() {
         }
     }
     m_fStdTable->removeRow(row);
+    emit standardsChanged(standardNames());
 }
 
 void StandardsMethodsPage::onAddChlorineStandard() {
@@ -613,6 +652,7 @@ void StandardsMethodsPage::onAddChlorineStandard() {
         m_isUpdatingTables = true;
         appendChlorineRow(name, trueSpin->value(), dbId);
         m_isUpdatingTables = false;
+        emit standardsChanged(standardNames());
     }
 }
 
@@ -629,6 +669,7 @@ void StandardsMethodsPage::onDeleteChlorineStandard() {
         }
     }
     m_clStdTable->removeRow(row);
+    emit standardsChanged(standardNames());
 }
 
 void StandardsMethodsPage::onAddMethod() {
@@ -750,8 +791,7 @@ void StandardsMethodsPage::updateFitChartPreview() {
     m_axisX->setTitleText(isFluorine ? "实验实测值 (μg/g)" : "实验实测值 (%)");
     m_axisY->setTitleText(isFluorine ? "标样干基真值 (μg/g)" : "标样干基真值 (%)");
 
-    const double padX = std::max(1e-4, (maxX - minX) * 0.15);
-    const double padY = std::max(1e-4, (maxY - minY) * 0.15);
-    m_axisX->setRange(minX - padX, maxX + padX);
-    m_axisY->setRange(minY - padY, maxY + padY);
+    const double minSpan = isFluorine ? 1.0 : 0.005;
+    ChartAxisHelper::autoScaleAxis(m_axisX, {m_scatterSeries, m_fitLineSeries}, true, 0.12, minSpan, false);
+    ChartAxisHelper::autoScaleAxis(m_axisY, {m_scatterSeries, m_fitLineSeries}, false, 0.12, minSpan, false);
 }

@@ -55,6 +55,11 @@ const QList<ValveMeta> &titraValveMetas() {
     return list;
 }
 
+const QList<ValveMeta> &allValveMetas() {
+    static const QList<ValveMeta> list = hydroValveMetas() + titraValveMetas();
+    return list;
+}
+
 struct MotorMeta {
     QString nodeId;
     QString tag;
@@ -276,6 +281,7 @@ void DebugPage::setupUi() {
 
     m_debugLogEdit = new QPlainTextEdit();
     m_debugLogEdit->setReadOnly(true);
+    m_debugLogEdit->setMaximumBlockCount(1500);
     m_debugLogEdit->setFixedHeight(88);
     m_debugLogEdit->setStyleSheet("background-color: #FAFBFC; border: 1px solid #E4E7ED; border-radius: 5px; "
                                   "font-family: Menlo, Monaco, monospace; font-size: 11px; color: #37474F;");
@@ -286,38 +292,38 @@ void DebugPage::setupUi() {
     // =========================================================================
     // 4. 信号连接
     // =========================================================================
-    connect(m_hydroTabBtn, &QPushButton::clicked, [this]() {
+    connect(m_hydroTabBtn, &QPushButton::clicked, this, [this]() {
         m_canvasStack->setCurrentIndex(0);
         m_hydroView->fitSchematic();
     });
-    connect(m_titraTabBtn, &QPushButton::clicked, [this]() {
+    connect(m_titraTabBtn, &QPushButton::clicked, this, [this]() {
         m_canvasStack->setCurrentIndex(1);
         m_titraView->fitSchematic();
     });
-    connect(fitBtn, &QPushButton::clicked, [this]() {
+    connect(fitBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvasStack->currentIndex() == 0) m_hydroView->fitSchematic();
         else m_titraView->fitSchematic();
     });
-    connect(zoomInBtn, &QPushButton::clicked, [this]() {
+    connect(zoomInBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvasStack->currentIndex() == 0) m_hydroView->zoomInView();
         else m_titraView->zoomInView();
     });
-    connect(zoomOutBtn, &QPushButton::clicked, [this]() {
+    connect(zoomOutBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvasStack->currentIndex() == 0) m_hydroView->zoomOutView();
         else m_titraView->zoomOutView();
     });
 
-    connect(m_hydroView, &SchematicView::nodeClicked, [this](const QString &id) {
+    connect(m_hydroView, &SchematicView::nodeClicked, this, [this](const QString &id) {
         onSchematicNodeClicked("hydro", id);
     });
-    connect(m_titraView, &SchematicView::nodeClicked, [this](const QString &id) {
+    connect(m_titraView, &SchematicView::nodeClicked, this, [this](const QString &id) {
         onSchematicNodeClicked("titra", id);
     });
 
     connect(m_confirmExecBtn, &QPushButton::clicked, this, &DebugPage::commitPendingLinkage);
     connect(m_cancelPendingBtn, &QPushButton::clicked, this, &DebugPage::cancelPendingLinkage);
 
-    connect(refreshSigBtn, &QPushButton::clicked, [this]() {
+    connect(refreshSigBtn, &QPushButton::clicked, this, [this]() {
         if (m_client && m_client->isConnected()) {
             m_client->pollHoldingRegisters();
             appendLog("[Modbus] 已触发保持寄存器 100–127 立即刷新");
@@ -326,7 +332,7 @@ void DebugPage::setupUi() {
         }
     });
 
-    connect(stopAllBtn, &QPushButton::clicked, [this]() {
+    connect(stopAllBtn, &QPushButton::clicked, this, [this]() {
         m_simValveState209 = 0;
         m_pendingValveState209 = 0;
         m_pendingPlungerActions.clear();
@@ -504,16 +510,16 @@ void DebugPage::setupInspectorPages() {
     vBtnRow->addWidget(m_valveCloseBtn);
     l1->addLayout(vBtnRow);
 
-    connect(m_valveOpenBtn, &QPushButton::clicked, [this]() {
-        for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+    connect(m_valveOpenBtn, &QPushButton::clicked, this, [this]() {
+        for (const auto &v : allValveMetas()) {
             if (v.nodeId == m_activeValveNodeId) {
                 setPendingValveBit(v.nodeId, v.bitMask, true);
                 break;
             }
         }
     });
-    connect(m_valveCloseBtn, &QPushButton::clicked, [this]() {
-        for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+    connect(m_valveCloseBtn, &QPushButton::clicked, this, [this]() {
+        for (const auto &v : allValveMetas()) {
             if (v.nodeId == m_activeValveNodeId) {
                 setPendingValveBit(v.nodeId, v.bitMask, false);
                 break;
@@ -1040,7 +1046,7 @@ void DebugPage::onSchematicNodeClicked(const QString &moduleKey, const QString &
     m_titraView->setSelectedNode(moduleKey == "titra" ? nodeId : QString());
 
     // 1. 开关阀与泵（Reg 209）：单击仅切换“待执行（预设）”状态，绝不直接下发启动
-    for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+    for (const auto &v : allValveMetas()) {
         if (v.nodeId == nodeId) {
             m_activeValveNodeId = nodeId;
             const bool nextOpen = ((m_pendingValveState209 & v.bitMask) == 0);
@@ -1235,7 +1241,7 @@ void DebugPage::refreshAllValveDisplays() {
     QStringList changedItems;
 
     // 1. 刷新全部 Reg 209 阀与泵节点及复选框
-    for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+    for (const auto &v : allValveMetas()) {
         refreshValveNodeDisplay(v.nodeId, v.bitMask);
 
         const bool committedOn = (committed & v.bitMask) != 0;
@@ -1244,10 +1250,11 @@ void DebugPage::refreshAllValveDisplays() {
         if (auto *cb = m_valveCheckBoxes.value(v.nodeId, nullptr)) {
             QSignalBlocker blocker(cb);
             cb->setChecked(pendingOn);
-            if (committedOn != pendingOn) {
-                cb->setStyleSheet("font-size: 11px; font-weight: bold; color: #7B1FA2;");
-            } else {
-                cb->setStyleSheet("font-size: 11px; color: #37474F;");
+            const QString targetStyle = (committedOn != pendingOn)
+                                            ? QStringLiteral("font-size: 11px; font-weight: bold; color: #7B1FA2;")
+                                            : QStringLiteral("font-size: 11px; color: #37474F;");
+            if (cb->styleSheet() != targetStyle) {
+                cb->setStyleSheet(targetStyle);
             }
         }
 
@@ -1316,12 +1323,20 @@ void DebugPage::refreshAllValveDisplays() {
                                    .arg(committed, 4, 16, QChar('0'))
                                    .arg(m_pendingValveState209, 4, 16, QChar('0'))
                                    .toUpper());
-        m_reg209Label->setStyleSheet("background-color: #F3E5F5; color: #6A1B9A; border: 1.5px solid #8E24AA; "
-                                     "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
+        const QString pendBadgeStyle = QStringLiteral(
+            "background-color: #F3E5F5; color: #6A1B9A; border: 1.5px solid #8E24AA; "
+            "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
+        if (m_reg209Label->styleSheet() != pendBadgeStyle) {
+            m_reg209Label->setStyleSheet(pendBadgeStyle);
+        }
     } else {
         m_reg209Label->setText(QString("209: 0x%1").arg(committed, 4, 16, QChar('0')).toUpper());
-        m_reg209Label->setStyleSheet("background-color: #ECEFF1; color: #455A64; border: 1px solid #CFD8DC; "
-                                     "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
+        const QString normBadgeStyle = QStringLiteral(
+            "background-color: #ECEFF1; color: #455A64; border: 1px solid #CFD8DC; "
+            "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: bold;");
+        if (m_reg209Label->styleSheet() != normBadgeStyle) {
+            m_reg209Label->setStyleSheet(normBadgeStyle);
+        }
     }
 
     const QString activeConfirmStyle =
@@ -1335,16 +1350,22 @@ void DebugPage::refreshAllValveDisplays() {
     if (pendingCount > 0) {
         const QString btnTxt = QString("✅ 确认执行 (%1项)").arg(pendingCount);
         m_confirmExecBtn->setText(btnTxt);
-        m_confirmExecBtn->setStyleSheet(activeConfirmStyle);
+        if (m_confirmExecBtn->styleSheet() != activeConfirmStyle) {
+            m_confirmExecBtn->setStyleSheet(activeConfirmStyle);
+        }
         m_cancelPendingBtn->setEnabled(true);
 
         if (m_inspConfirmBtn) {
             m_inspConfirmBtn->setText(QString("✅ 确认执行联动 (%1项)").arg(pendingCount));
-            m_inspConfirmBtn->setStyleSheet(activeConfirmStyle);
+            if (m_inspConfirmBtn->styleSheet() != activeConfirmStyle) {
+                m_inspConfirmBtn->setStyleSheet(activeConfirmStyle);
+            }
         }
         if (m_plungerConfirmBtn) {
             m_plungerConfirmBtn->setText(QString("✅ 确认执行全部待选 (%1项)").arg(pendingCount));
-            m_plungerConfirmBtn->setStyleSheet(activeConfirmStyle);
+            if (m_plungerConfirmBtn->styleSheet() != activeConfirmStyle) {
+                m_plungerConfirmBtn->setStyleSheet(activeConfirmStyle);
+            }
         }
         if (m_pendingSummaryLabel) {
             m_pendingSummaryLabel->setText(QString("待确认执行 (%1项): %2")
@@ -1353,16 +1374,22 @@ void DebugPage::refreshAllValveDisplays() {
         }
     } else {
         m_confirmExecBtn->setText("✅ 确认执行联动");
-        m_confirmExecBtn->setStyleSheet(idleConfirmStyle);
+        if (m_confirmExecBtn->styleSheet() != idleConfirmStyle) {
+            m_confirmExecBtn->setStyleSheet(idleConfirmStyle);
+        }
         m_cancelPendingBtn->setEnabled(false);
 
         if (m_inspConfirmBtn) {
             m_inspConfirmBtn->setText("✅ 确认执行联动下发");
-            m_inspConfirmBtn->setStyleSheet(idleConfirmStyle);
+            if (m_inspConfirmBtn->styleSheet() != idleConfirmStyle) {
+                m_inspConfirmBtn->setStyleSheet(idleConfirmStyle);
+            }
         }
         if (m_plungerConfirmBtn) {
             m_plungerConfirmBtn->setText("✅ 确认执行全部待选阀泵");
-            m_plungerConfirmBtn->setStyleSheet(idleConfirmStyle);
+            if (m_plungerConfirmBtn->styleSheet() != idleConfirmStyle) {
+                m_plungerConfirmBtn->setStyleSheet(idleConfirmStyle);
+            }
         }
         if (m_pendingSummaryLabel) {
             m_pendingSummaryLabel->setText("当前无待执行更改（可点击原理图或勾选上方阀/泵进行多选预设）");
@@ -1379,7 +1406,7 @@ void DebugPage::commitPendingLinkage() {
 
     // 汇总本次联动变更的阀与泵明细
     QStringList executedDetails;
-    for (const auto &v : hydroValveMetas() + titraValveMetas()) {
+    for (const auto &v : allValveMetas()) {
         const bool wasOn = (prevCommitted & v.bitMask) != 0;
         const bool nowOn = (m_pendingValveState209 & v.bitMask) != 0;
         if (wasOn != nowOn) {

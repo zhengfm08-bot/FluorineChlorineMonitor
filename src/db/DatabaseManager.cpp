@@ -76,8 +76,14 @@ bool DatabaseManager::initialize(const QString &dbFilePath) {
 }
 
 void DatabaseManager::close() {
-    if (m_db.isOpen()) {
-        m_db.close();
+    if (m_db.isValid()) {
+        if (m_db.isOpen()) {
+            m_db.close();
+        }
+        m_db = QSqlDatabase();
+        if (QSqlDatabase::contains(kConnectionName)) {
+            QSqlDatabase::removeDatabase(kConnectionName);
+        }
     }
     m_initialized = false;
 }
@@ -279,17 +285,17 @@ void DatabaseManager::seedDefaultsIfEmpty() {
                     "-69.8", "-98.2", "-115.6", "-128.4", "-139.2",
                     "-", "-", "2.500", "245.2",
                     false, 0.0, false, 0.0, "2026-11-26 09:15:00", "张工", "日校准基准"),
-            makeRec(2, "样品测试", "煤炭氟氯标准方法", "滴定完成", "1号", "GBW11121 煤标样-低氟", "500.00", "2.00",
+            makeRec(2, "标样测试", "煤炭氟氯标准方法", "滴定完成", "1号", "GBW11121 煤标样-低氟", "500.00", "2.00",
                     "45.9", formatDryBasis(45.9, 2.00), "303.8", formatDryBasis(303.8, 2.00),
                     "-", "-", "-", "-", "-",
                     "-108.4", "-145.2", "0.428", "245.1",
                     true, 45.9, true, 303.8, "2026-11-26 09:28:10", "张工", "低氟煤标样"),
-            makeRec(3, "样品测试", "煤炭氟氯标准方法", "滴定完成", "2号", "GBW11122 煤标样-中氟", "500.00", "2.00",
+            makeRec(3, "标样测试", "煤炭氟氯标准方法", "滴定完成", "2号", "GBW11122 煤标样-中氟", "500.00", "2.00",
                     "120.0", formatDryBasis(120.0, 2.00), "1127.0", formatDryBasis(1127.0, 2.00),
                     "-", "-", "-", "-", "-",
                     "-121.6", "-149.8", "1.589", "245.3",
                     true, 120.0, true, 1127.0, "2026-11-26 09:34:20", "张工", "中氟煤标样"),
-            makeRec(4, "样品测试", "煤炭氟氯标准方法", "滴定完成", "1号", "GBW11123 煤标样-高氟", "500.00", "2.00",
+            makeRec(4, "标样测试", "煤炭氟氯标准方法", "滴定完成", "1号", "GBW11123 煤标样-高氟", "500.00", "2.00",
                     "258.2", formatDryBasis(258.2, 2.00), "2734.2", formatDryBasis(2734.2, 2.00),
                     "-", "-", "-", "-", "-",
                     "-136.5", "-156.4", "3.856", "245.4",

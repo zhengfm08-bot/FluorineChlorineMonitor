@@ -15,8 +15,10 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QHideEvent>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QSpinBox>
 #include <QTimer>
 #include <QWidget>
@@ -50,6 +52,9 @@ public slots:
     /// 接收下位机 Modbus 遥测数据，刷新炉膛实时温度/功率曲线
     void updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry);
 
+    /// 切换至/离开参数设置界面时控制波形记录并清空历史曲线数据
+    void setPageActive(bool active);
+
 signals:
     /// 请求将参数下发日志写入通讯日志页面
     void commLogRequested(const QString &msg);
@@ -60,9 +65,18 @@ private slots:
     void onSendClicked();    ///< 组装指令并通过 Modbus 下发至下位机
     void onTempSimStep();    ///< 模拟炉膛与冷凝温度/功率响应曲线
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+
 private:
     void setupUi();
     void setupCharts();
+    void clearChartsData();
+    void updateFurnaceChartAxes();
+    void updateCondenserChartAxes();
+    void loadSavedParams();
+    void saveParamsToStorage() const;
 
     ModbusClient *m_client;
 
@@ -137,9 +151,11 @@ private:
     QPushButton *m_resetBtn = nullptr;
     QPushButton *m_simTempBtn = nullptr;
 
-    // 温控曲线模拟状态
+    // 温控曲线模拟与页面激活状态
     QTimer *m_tempSimTimer = nullptr;
     int m_tempSimTick = 0;
+    int m_telemetryTick = 0;
+    bool m_isPageActive = false;
     double m_simFurnaceTemp = 25.0;
     double m_simCondenserTemp = 24.0;
 };

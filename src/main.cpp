@@ -38,5 +38,7 @@ int main(int argc, char *argv[]) {
     AnalyzerMainWindow window;
     window.show();
 
-    return app.exec();
+    const int exitCode = app.exec();
+    DatabaseManager::instance().close();
+    return exitCode;
 }

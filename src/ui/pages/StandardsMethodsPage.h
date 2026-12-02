@@ -48,6 +48,9 @@ public:
     /// 获取所有已定义的方法名称列表
     QStringList methodNames() const;
 
+    /// 获取所有已登记的标样名称列表（合并氟标样与氯标样，去重保序）
+    QStringList standardNames() const;
+
     /// 获取指定名称方法的线性参数；若未找到返回 valid=false
     ExperimentModels::AnalysisMethodParams methodParams(const QString &name) const;
 
@@ -76,6 +79,9 @@ signals:
 
     /// 当方法列表发生增删或名称变更时发出通知
     void methodsChanged(const QStringList &names);
+
+    /// 当氟/氯标样列表发生增删或名称变更时发出通知
+    void standardsChanged(const QStringList &names);
 
 private slots:
     void onAddFluorineStandard();

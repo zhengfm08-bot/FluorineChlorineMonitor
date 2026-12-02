@@ -24,6 +24,7 @@ set(PROJECT_SOURCES
     src/comm/ModbusClient.cpp
     src/ui/AnalyzerMainWindow.h
     src/ui/AnalyzerMainWindow.cpp
+    src/ui/ChartAxisHelper.h
     src/ui/pages/PlaceholderPage.h
     src/ui/pages/ExperimentPage.h
     src/ui/pages/ExperimentPage.cpp

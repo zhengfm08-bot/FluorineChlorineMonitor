@@ -14,6 +14,7 @@ HEADERS  += \
     src/comm/ModbusProtocol.h \
     src/comm/ModbusClient.h \
     src/ui/AnalyzerMainWindow.h \
+    src/ui/ChartAxisHelper.h \
     src/ui/pages/PlaceholderPage.h \
     src/ui/pages/ExperimentPage.h \
     src/ui/pages/CommPage.h \

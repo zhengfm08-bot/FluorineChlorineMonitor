@@ -1,19 +1,19 @@
 /**
  * @file ExperimentPage.cpp
- * @brief 【实验界面】实现：负责样品任务表管理（含方法列）、标样拟合与重算、氟/氯双曲线绘制及遥测刷新
+ * @brief 【实验界面】实现：负责样品任务表内联编辑（含测试项/标样/方法/集液杯下拉框）、
+ *        标样拟合与重算、氟/氯双曲线绘制及下位机遥测刷新
  */
 
 #include "ExperimentPage.h"
 #include "db/DatabaseManager.h"
-#include "ui/pages/StandardsMethodsPage.h"
+#include "ui/ChartAxisHelper.h"
 #include "ui/pages/ParamsPage.h"
+#include "ui/pages/StandardsMethodsPage.h"
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QComboBox>
 #include <QDateTime>
-#include <QDialog>
-#include <QDoubleSpinBox>
-#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -29,6 +29,18 @@
 
 using namespace ExperimentModels;
 
+namespace {
+constexpr int kMaxExperimentCurvePoints = 600;
+
+bool isCalibTestType(const QString &testType) {
+    return testType == "Fk+Clt" || testType == "仅Fk" || testType == "仅Clt";
+}
+
+bool isSampleOrStandardTestType(const QString &testType) {
+    return testType == "样品测试" || testType == "标样测试";
+}
+} // namespace
+
 ExperimentPage::ExperimentPage(ModbusClient *client, QWidget *parent)
     : QWidget(parent), m_client(client), m_titrationWorkflow(new TitrationWorkflow(client, this)) {
     setupUi();
@@ -40,11 +52,55 @@ void ExperimentPage::setStandardsMethodsPage(StandardsMethodsPage *page) {
     m_standardsPage = page;
     if (m_standardsPage) {
         syncMethodChoices(m_standardsPage->methodNames());
+        syncStandardChoices(m_standardsPage->standardNames());
     }
 }
 
 void ExperimentPage::setParamsPage(ParamsPage *page) {
     m_paramsPage = page;
+}
+
+QStringList ExperimentPage::currentMethodNames() const {
+    QStringList methods = m_standardsPage ? m_standardsPage->methodNames() : QStringList();
+    if (methods.isEmpty()) {
+        const auto dbMethods = DatabaseManager::instance().loadMethods();
+        for (const auto &m : dbMethods) {
+            if (!m.name.trimmed().isEmpty() && !methods.contains(m.name.trimmed())) {
+                methods.append(m.name.trimmed());
+            }
+        }
+    }
+    if (methods.isEmpty()) {
+        methods << "煤炭氟氯标准方法" << "矿石精粉通用方法";
+    }
+    return methods;
+}
+
+QStringList ExperimentPage::currentStandardNames() const {
+    QStringList stds = m_standardsPage ? m_standardsPage->standardNames() : QStringList();
+    if (stds.isEmpty()) {
+        const auto fList = DatabaseManager::instance().loadFluorineStandards();
+        for (const auto &s : fList) {
+            if (!s.name.trimmed().isEmpty() && !stds.contains(s.name.trimmed())) {
+                stds.append(s.name.trimmed());
+            }
+        }
+        const auto clList = DatabaseManager::instance().loadChlorineStandards();
+        for (const auto &s : clList) {
+            if (!s.name.trimmed().isEmpty() && !stds.contains(s.name.trimmed())) {
+                stds.append(s.name.trimmed());
+            }
+        }
+    }
+    if (stds.isEmpty()) {
+        stds << "GBW11121 煤标样-低氟"
+             << "GBW11122 煤标样-中氟"
+             << "GBW11123 煤标样-高氟"
+             << "GBW11125 煤标样-低氯"
+             << "GBW11126 煤标样-中氯"
+             << "GBW11127 煤标样-高氯";
+    }
+    return stds;
 }
 
 void ExperimentPage::syncMethodChoices(const QStringList &methodNames) {
@@ -57,6 +113,36 @@ void ExperimentPage::syncMethodChoices(const QStringList &methodNames) {
             cb->addItems(methodNames);
             const int idx = cb->findText(current);
             cb->setCurrentIndex(idx >= 0 ? idx : 0);
+            if (auto *it = m_resultTable->item(r, ColMethod)) {
+                m_isUpdatingTable = true;
+                it->setText(cb->currentText());
+                m_isUpdatingTable = false;
+            }
+            cb->blockSignals(false);
+        }
+    }
+}
+
+void ExperimentPage::syncStandardChoices(const QStringList &standardNames) {
+    if (!m_resultTable || standardNames.isEmpty()) return;
+    for (int r = 0; r < m_resultTable->rowCount(); ++r) {
+        if (rowTestType(r) != "标样测试") continue;
+        if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(r, ColSampleName))) {
+            const QString current = cb->currentText().trimmed();
+            cb->blockSignals(true);
+            cb->clear();
+            cb->addItems(standardNames);
+            int idx = cb->findText(current);
+            if (idx < 0 && !current.isEmpty()) {
+                cb->addItem(current);
+                idx = cb->findText(current);
+            }
+            cb->setCurrentIndex(idx >= 0 ? idx : 0);
+            if (auto *it = m_resultTable->item(r, ColSampleName)) {
+                m_isUpdatingTable = true;
+                it->setText(cb->currentText());
+                m_isUpdatingTable = false;
+            }
             cb->blockSignals(false);
         }
     }
@@ -87,6 +173,7 @@ void ExperimentPage::setupUi() {
 
     m_addSampleBtn = new QPushButton("➕ 增加样品");
     m_addSampleBtn->setObjectName("PrimaryBtn");
+    m_addSampleBtn->setToolTip("直接在表格末尾新增一行，默认继承上一个样品的名称与水份");
 
     m_delSampleBtn = new QPushButton("🗑️ 删除样品");
     m_delSampleBtn->setObjectName("SecondaryBtn");
@@ -126,7 +213,7 @@ void ExperimentPage::setupUi() {
     auto *tableHeaderRow = new QHBoxLayout();
     auto *tableTitle = new QLabel("📋 样品检测任务与结果数据表（含空干基 / 干基含量）");
     tableTitle->setStyleSheet("font-size: 14px; font-weight: bold; color: #37474F;");
-    auto *tableHint = new QLabel("提示：按住 Command/Shift 可多选行；选中已完成标样可点击“标样拟合”，更换方法后可点击“重新计算”");
+    auto *tableHint = new QLabel("提示：点击“增加样品”直接在表格内填写名称、重量、水份（测试项选“标样测试”时可下拉选标样）；按住 Command/Shift 可多选行");
     tableHint->setStyleSheet("font-size: 12px; color: #90A4AE;");
     tableHeaderRow->addWidget(tableTitle);
     tableHeaderRow->addStretch();
@@ -150,13 +237,13 @@ void ExperimentPage::setupUi() {
     hHeader->setContextMenuPolicy(Qt::CustomContextMenu);
 
     m_resultTable->setColumnWidth(ColId, 56);
-    m_resultTable->setColumnWidth(ColTestType, 92);
+    m_resultTable->setColumnWidth(ColTestType, 102);
     m_resultTable->setColumnWidth(ColMethod, 155);
     m_resultTable->setColumnWidth(ColStatus, 100);
-    m_resultTable->setColumnWidth(ColCupChannel, 72);
-    m_resultTable->setColumnWidth(ColSampleName, 170);
-    m_resultTable->setColumnWidth(ColWeight, 90);
-    m_resultTable->setColumnWidth(ColWater, 82);
+    m_resultTable->setColumnWidth(ColCupChannel, 76);
+    m_resultTable->setColumnWidth(ColSampleName, 175);
+    m_resultTable->setColumnWidth(ColWeight, 92);
+    m_resultTable->setColumnWidth(ColWater, 84);
     m_resultTable->setColumnWidth(ColFAirDried, 136);
     m_resultTable->setColumnWidth(ColFDry, 116);
     m_resultTable->setColumnWidth(ColClAirDried, 140);
@@ -181,7 +268,10 @@ void ExperimentPage::setupUi() {
     m_resultTable->setAlternatingRowColors(true);
     m_resultTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_resultTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    m_resultTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_resultTable->setEditTriggers(QAbstractItemView::DoubleClicked |
+                                   QAbstractItemView::SelectedClicked |
+                                   QAbstractItemView::EditKeyPressed |
+                                   QAbstractItemView::AnyKeyPressed);
     m_resultTable->setContextMenuPolicy(Qt::CustomContextMenu);
 
     loadRecordsFromDatabase();
@@ -350,9 +440,10 @@ void ExperimentPage::setupCharts() {
 }
 
 void ExperimentPage::setupConnections() {
-    connect(m_startStopBtn, &QPushButton::clicked, [this]() {
+    connect(m_startStopBtn, &QPushButton::clicked, this, [this]() {
         if (m_isRunning) {
             m_isRunning = false;
+            m_workflowTargetRow = -1;
             m_titrationWorkflow->stopTask();
             m_startStopBtn->setText("▶ 开始实验");
             m_startStopBtn->setObjectName("PrimaryBtn");
@@ -383,14 +474,15 @@ void ExperimentPage::setupConnections() {
         m_clVoltageSeries->clear();
         m_clDerivativeSeries->clear();
 
-        const QString testType = m_resultTable->item(targetRow, ColTestType)->text();
+        const QString testType = rowTestType(targetRow);
         TitrationTaskType taskType = TitrationTaskType::SampleTitration;
         if (testType == "Fk+Clt") taskType = TitrationTaskType::FkAndClt;
         else if (testType == "仅Fk") taskType = TitrationTaskType::FkOnly;
         else if (testType == "仅Clt") taskType = TitrationTaskType::CltOnly;
 
         bool okW = false;
-        double weightMg = m_resultTable->item(targetRow, ColWeight)->text().toDouble(&okW);
+        auto *weightItem = m_resultTable->item(targetRow, ColWeight);
+        double weightMg = weightItem ? weightItem->text().toDouble(&okW) : 0.0;
         if (!okW || weightMg <= 0.0) weightMg = 500.0;
 
         const TitrationConfig cfg = m_paramsPage ? m_paramsPage->titrationConfig() : TitrationConfig();
@@ -398,7 +490,7 @@ void ExperimentPage::setupConnections() {
 
         int cupCh = 1;
         if (taskType == TitrationTaskType::SampleTitration) {
-            const QString cupStr = m_resultTable->item(targetRow, ColCupChannel)->text().trimmed();
+            const QString cupStr = rowCupChannel(targetRow);
             if (cupStr == "2号") {
                 cupCh = 2;
             } else if (cupStr == "1号") {
@@ -406,7 +498,7 @@ void ExperimentPage::setupConnections() {
             } else {
                 cupCh = m_nextCupChannel;
                 m_nextCupChannel = (m_nextCupChannel == 1) ? 2 : 1; // 1号/2号集液杯双通道交替
-                m_resultTable->item(targetRow, ColCupChannel)->setText(QString("%1号").arg(cupCh));
+                setRowCupChannel(targetRow, QString("%1号").arg(cupCh));
             }
         }
 
@@ -415,7 +507,7 @@ void ExperimentPage::setupConnections() {
     });
 
     // 滴定流程状态机信号绑定
-    connect(m_titrationWorkflow, &TitrationWorkflow::stepChanged,
+    connect(m_titrationWorkflow, &TitrationWorkflow::stepChanged, this,
             [this](const QString &stepCode, const QString &desc, int cupChannel) {
         if (m_workflowStepLabel) {
             m_workflowStepLabel->setText(
@@ -423,37 +515,35 @@ void ExperimentPage::setupConnections() {
         }
     });
 
-    connect(m_titrationWorkflow, &TitrationWorkflow::fluorinePointRecorded,
+    connect(m_titrationWorkflow, &TitrationWorkflow::fluorinePointRecorded, this,
             [this](double timeSec, double voltageMv) {
+        if (m_fVoltageSeries->count() >= kMaxExperimentCurvePoints) {
+            m_fVoltageSeries->remove(0);
+        }
         m_fVoltageSeries->append(timeSec, voltageMv);
-        if (timeSec > m_fAxisX->max()) {
-            m_fAxisX->setRange(0, timeSec + 10.0);
-        }
-        if (voltageMv < m_fAxisY->min() || voltageMv > m_fAxisY->max()) {
-            m_fAxisY->setRange(qMin(m_fAxisY->min(), voltageMv - 20.0),
-                               qMax(m_fAxisY->max(), voltageMv + 20.0));
-        }
+        updateFChartAxes();
     });
 
-    connect(m_titrationWorkflow, &TitrationWorkflow::fluorineNernstFitted,
+    connect(m_titrationWorkflow, &TitrationWorkflow::fluorineNernstFitted, this,
             [this](double, const QList<QPointF> &lgCPoints) {
         switchFChartToCalibrationMode(lgCPoints);
     });
 
-    connect(m_titrationWorkflow, &TitrationWorkflow::chlorinePointRecorded,
+    connect(m_titrationWorkflow, &TitrationWorkflow::chlorinePointRecorded, this,
             [this](double volumeMl, double voltageMv, double deriv) {
+        if (m_clVoltageSeries->count() >= kMaxExperimentCurvePoints) {
+            m_clVoltageSeries->remove(0);
+        }
+        if (m_clDerivativeSeries->count() >= kMaxExperimentCurvePoints) {
+            m_clDerivativeSeries->remove(0);
+        }
         m_clVoltageSeries->append(volumeMl, voltageMv);
         m_clDerivativeSeries->append(volumeMl, deriv);
-        if (volumeMl > m_clAxisX->max()) {
-            m_clAxisX->setRange(0, volumeMl + 0.5);
-        }
-        if (deriv > m_clAxisYDeriv->max()) {
-            m_clAxisYDeriv->setRange(0, deriv * 1.15);
-        }
+        updateClChartAxes();
         m_pumpPosLabel->setText(QString("💉 硝酸银注射泵: <b>%1 mL</b>").arg(volumeMl, 0, 'f', 3));
     });
 
-    connect(m_titrationWorkflow, &TitrationWorkflow::workflowFinished,
+    connect(m_titrationWorkflow, &TitrationWorkflow::workflowFinished, this,
             [this](bool, double fAirRaw, double clAirRaw, double fkSlopeMv, double cltEndpointMv, const QString &) {
         m_isRunning = false;
         m_startStopBtn->setText("▶ 开始实验");
@@ -469,12 +559,13 @@ void ExperimentPage::setupConnections() {
         m_workflowTargetRow = -1;
         if (row < 0 || row >= m_resultTable->rowCount()) return;
 
+        m_isUpdatingTable = true;
         setRowStatus(row, "滴定完成");
         const QString nowStr = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
         m_resultTable->item(row, ColTestTime)->setText(nowStr);
 
-        const QString testType = m_resultTable->item(row, ColTestType)->text();
-        if (testType == "Fk+Clt" || testType == "仅Fk" || testType == "仅Clt") {
+        const QString testType = rowTestType(row);
+        if (isCalibTestType(testType)) {
             m_resultTable->item(row, ColFAirDried)->setText(
                 testType == "仅Clt" ? "-" : QString("斜率: %1 mV").arg(fkSlopeMv, 0, 'f', 1));
             m_resultTable->item(row, ColFDry)->setText("-");
@@ -496,6 +587,7 @@ void ExperimentPage::setupConnections() {
                 m_resultTable->item(row, ColClEndpointMv)->setText(
                     QString::number(cltEndpointMv, 'f', 1));
             }
+            m_isUpdatingTable = false;
             emit fkCltChanged(latestFkCltRecord());
         } else {
             bool okM = false;
@@ -522,8 +614,7 @@ void ExperimentPage::setupConnections() {
                 }
             }
 
-            m_resultTable->item(row, ColCupChannel)->setText(
-                QString("%1号").arg(m_titrationWorkflow->currentCupChannel()));
+            setRowCupChannel(row, QString("%1号").arg(m_titrationWorkflow->currentCupChannel()));
             m_resultTable->item(row, ColFAirDried)->setText(QString::number(fAirDisp, 'f', 1));
             m_resultTable->item(row, ColFDry)->setText(QString::number(fDryDisp, 'f', 1));
             m_resultTable->item(row, ColClAirDried)->setText(QString::number(clAirDisp, 'f', 1));
@@ -536,6 +627,7 @@ void ExperimentPage::setupConnections() {
                 QString::number(m_titrationWorkflow->clAgno3VolMl(), 'f', 3));
             m_resultTable->item(row, ColClEndpointMv)->setText(
                 QString::number(m_titrationWorkflow->clEndpointMv(), 'f', 1));
+            m_isUpdatingTable = false;
         }
         syncRowToDatabase(row);
         if (testType != "仅Fk") {
@@ -554,7 +646,7 @@ void ExperimentPage::setupConnections() {
         }
     });
 
-    connect(m_titrationWorkflow, &TitrationWorkflow::workflowAborted, [this](const QString &reason) {
+    connect(m_titrationWorkflow, &TitrationWorkflow::workflowAborted, this, [this](const QString &reason) {
         m_isRunning = false;
         m_workflowTargetRow = -1;
         m_startStopBtn->setText("▶ 开始实验");
@@ -566,7 +658,7 @@ void ExperimentPage::setupConnections() {
         }
     });
 
-    connect(m_heatCoolBtn, &QPushButton::clicked, [this]() {
+    connect(m_heatCoolBtn, &QPushButton::clicked, this, [this]() {
         m_isHeating = !m_isHeating;
         if (m_client && m_client->isConnected()) {
             // 寄存器 232：0 停止升温，1 开始升温
@@ -583,11 +675,21 @@ void ExperimentPage::setupConnections() {
         }
     });
 
-    connect(m_initBtn, &QPushButton::clicked, [this]() {
+    connect(m_initBtn, &QPushButton::clicked, this, [this]() {
         m_simTimer->stop();
         m_activeTestRow = -1;
         m_simDemoBtn->setText("⚡ 模拟波形");
         m_simTick = 0;
+        m_simClPoints.clear();
+        if (m_isRunning) {
+            m_isRunning = false;
+            m_workflowTargetRow = -1;
+            m_titrationWorkflow->stopTask();
+            m_startStopBtn->setText("▶ 开始实验");
+            m_startStopBtn->setObjectName("PrimaryBtn");
+            m_startStopBtn->style()->unpolish(m_startStopBtn);
+            m_startStopBtn->style()->polish(m_startStopBtn);
+        }
         m_fVoltageSeries->clear();
         switchFChartToMeasurementMode();
         m_clVoltageSeries->clear();
@@ -606,17 +708,62 @@ void ExperimentPage::setupConnections() {
     connect(m_resultTable->horizontalHeader(), &QHeaderView::customContextMenuRequested,
             this, &ExperimentPage::onHeaderContextMenu);
 
-    connect(m_resultTable, &QTableWidget::cellDoubleClicked, [this](int row, int col) {
-        if (col == ColRemark) {
-            editRowRemark(row);
+    // 表格单元格内联编辑同步数据库（样品名称、重量、水份、操作员、备注）
+    connect(m_resultTable, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
+        if (m_isLoadingFromDb || m_isUpdatingTable || !item) return;
+        const int row = item->row();
+        const int col = item->column();
+        if (row < 0 || row >= m_resultTable->rowCount()) return;
+
+        const QString testType = rowTestType(row);
+        m_isUpdatingTable = true;
+
+        if (col == ColWeight && isSampleOrStandardTestType(testType)) {
+            bool ok = false;
+            const double val = item->text().trimmed().toDouble(&ok);
+            if (ok && val > 0.0) {
+                item->setText(QString::number(val, 'f', 2));
+            } else if (item->text().trimmed().isEmpty()) {
+                item->setText("500.00");
+            }
+        } else if (col == ColWater && isSampleOrStandardTestType(testType)) {
+            bool ok = false;
+            const double moisture = item->text().trimmed().toDouble(&ok);
+            if (ok && moisture >= 0.0 && moisture < 99.9) {
+                item->setText(QString::number(moisture, 'f', 2));
+                // 若已完成测试，修改水份后即时联动更新干基显示值
+                if (auto *fAirIt = m_resultTable->item(row, ColFAirDried)) {
+                    bool okF = false;
+                    const double fAir = fAirIt->text().toDouble(&okF);
+                    if (okF && m_resultTable->item(row, ColFDry)) {
+                        m_resultTable->item(row, ColFDry)->setText(formatDryBasis(fAir, moisture));
+                    }
+                }
+                if (auto *clAirIt = m_resultTable->item(row, ColClAirDried)) {
+                    bool okCl = false;
+                    const double clAir = clAirIt->text().toDouble(&okCl);
+                    if (okCl && m_resultTable->item(row, ColClDry)) {
+                        m_resultTable->item(row, ColClDry)->setText(formatDryBasis(clAir, moisture));
+                    }
+                }
+            } else if (item->text().trimmed().isEmpty()) {
+                item->setText("0.00");
+            }
+        } else if (col == ColSampleName || col == ColOperator || col == ColRemark) {
+            item->setText(item->text().trimmed());
         }
+
+        m_isUpdatingTable = false;
+        syncRowToDatabase(row);
     });
 
-    connect(m_resultTable, &QTableWidget::cellClicked, [this](int row, int) {
+    connect(m_resultTable, &QTableWidget::cellClicked, this, [this](int row, int) {
         if (m_simTimer->isActive()) return;
         if (row < 0 || row >= m_resultTable->rowCount()) return;
-        const QString testType = m_resultTable->item(row, ColTestType)->text();
-        const QString status = m_resultTable->item(row, ColStatus)->data(Qt::UserRole).toString();
+        auto *statusItem = m_resultTable->item(row, ColStatus);
+        if (!statusItem) return;
+        const QString testType = rowTestType(row);
+        const QString status = statusItem->data(Qt::UserRole).toString();
         if (testType == "Fk+Clt" && status == "滴定完成") {
             switchFChartToCalibrationMode(defaultCalibrationPoints(58.6));
         }
@@ -624,38 +771,14 @@ void ExperimentPage::setupConnections() {
 
     m_simTimer = new QTimer(this);
     connect(m_simTimer, &QTimer::timeout, this, &ExperimentPage::onSimulateStep);
-    connect(m_simDemoBtn, &QPushButton::clicked, [this]() {
+    connect(m_simDemoBtn, &QPushButton::clicked, this, [this]() {
         if (m_simTimer->isActive()) {
             m_simTimer->stop();
             m_simDemoBtn->setText("⚡ 模拟波形");
         } else {
             m_activeTestRow = findNextPendingRow();
             if (m_activeTestRow < 0) {
-                const int nextSeq = m_resultTable->rowCount() + 1;
-                const QString defMethod = (m_standardsPage && !m_standardsPage->methodNames().isEmpty())
-                                              ? m_standardsPage->methodNames().first()
-                                              : QStringLiteral("煤炭氟氯标准方法");
-                ExperimentRecord rec;
-                rec.seqNo = nextSeq;
-                rec.testType = "样品测试";
-                rec.methodName = defMethod;
-                rec.status = "";
-                rec.cupChannel = "1号";
-                rec.sampleName = "模拟测试样";
-                rec.weightStr = "500.00";
-                rec.waterStr = "2.15";
-                rec.fAirVal = "待测";
-                rec.fDryVal = "待测";
-                rec.clAirVal = "待测";
-                rec.clDryVal = "待测";
-                rec.sampleFE1 = "待测";
-                rec.sampleFE2 = "待测";
-                rec.clAgno3Vol = "待测";
-                rec.clEndpointMv = "待测";
-                rec.testTime = "等待运行";
-                rec.operatorName = "张工";
-                rec.id = DatabaseManager::instance().addExperimentRecord(rec);
-                appendTableRow(rec);
+                onAddSampleClicked();
                 m_activeTestRow = m_resultTable->rowCount() - 1;
             }
             m_resultTable->selectRow(m_activeTestRow);
@@ -676,6 +799,7 @@ void ExperimentPage::setupConnections() {
 
 void ExperimentPage::updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry,
                                      double syringeTotalVolMl, int syringeTotalSteps) {
+    Q_UNUSED(sampleTick);
     if (m_titrationWorkflow) {
         m_titrationWorkflow->onTelemetryUpdated(telemetry);
     }
@@ -708,10 +832,6 @@ void ExperimentPage::updateTelemetry(int sampleTick, const ModbusTelemetry &tele
     if (m_carrierFlowLabel) {
         m_carrierFlowLabel->setText(QString("🌬️ 载气流量: <b>%1 mL/min</b>")
                                         .arg(telemetry.carrierFlowMlMin, 0, 'f', 1));
-    }
-    if (m_isRunning && m_fVoltageSeries && m_clVoltageSeries && (!m_simTimer || !m_simTimer->isActive())) {
-        m_fVoltageSeries->append(sampleTick, telemetry.fVoltageMv);
-        m_clVoltageSeries->append(pumpVol, telemetry.clVoltageMv);
     }
 }
 
@@ -757,18 +877,20 @@ QWidget* ExperimentPage::createStatusBadge(const QString &status) {
 
 void ExperimentPage::setRowStatus(int row, const QString &status) {
     if (row < 0 || row >= m_resultTable->rowCount()) return;
-    QTableWidgetItem *typeItem = m_resultTable->item(row, ColTestType);
     QTableWidgetItem *statusItem = m_resultTable->item(row, ColStatus);
-    if (!typeItem || !statusItem) return;
+    if (!statusItem) return;
 
-    const QString testType = typeItem->text();
+    const QString testType = rowTestType(row);
     QString effectiveStatus = status.trimmed();
-    if (testType == "Fk+Clt" && effectiveStatus == "分解中") {
+    if (isCalibTestType(testType) && effectiveStatus == "分解中") {
         effectiveStatus = "滴定中";
     }
 
+    const bool prevUpdating = m_isUpdatingTable;
+    m_isUpdatingTable = true;
     statusItem->setData(Qt::UserRole, effectiveStatus);
     statusItem->setText("");
+    m_isUpdatingTable = prevUpdating;
 
     if (effectiveStatus.isEmpty()) {
         m_resultTable->setCellWidget(row, ColStatus, nullptr);
@@ -834,7 +956,7 @@ void ExperimentPage::loadRecordsFromDatabase() {
 }
 
 void ExperimentPage::syncRowToDatabase(int row) const {
-    if (row < 0 || row >= m_resultTable->rowCount()) return;
+    if (m_isLoadingFromDb || row < 0 || row >= m_resultTable->rowCount()) return;
     auto *idItem = m_resultTable->item(row, ColId);
     if (!idItem) return;
     const int dbId = idItem->data(Qt::UserRole).toInt();
@@ -843,11 +965,11 @@ void ExperimentPage::syncRowToDatabase(int row) const {
     ExperimentRecord rec;
     rec.id = dbId;
     rec.seqNo = idItem->text().toInt();
-    rec.testType = m_resultTable->item(row, ColTestType)->text();
+    rec.testType = rowTestType(row);
     rec.methodName = rowMethodName(row);
     rec.status = m_resultTable->item(row, ColStatus)->data(Qt::UserRole).toString();
-    rec.cupChannel = m_resultTable->item(row, ColCupChannel)->text();
-    rec.sampleName = m_resultTable->item(row, ColSampleName)->text();
+    rec.cupChannel = rowCupChannel(row);
+    rec.sampleName = rowSampleName(row);
     rec.weightStr = m_resultTable->item(row, ColWeight)->text();
     rec.waterStr = m_resultTable->item(row, ColWater)->text();
     rec.fAirVal = m_resultTable->item(row, ColFAirDried)->text();
@@ -890,14 +1012,16 @@ void ExperimentPage::editRowRemark(int row) {
     const QString newRemark = QInputDialog::getText(
         this,
         "编辑备注",
-        QString("样品「%1」备注：").arg(m_resultTable->item(row, ColSampleName)->text()),
+        QString("样品「%1」备注：").arg(rowSampleName(row)),
         QLineEdit::Normal,
         remarkItem->text(),
         &ok);
     if (!ok) return;
 
     const QString trimmed = newRemark.trimmed();
+    m_isUpdatingTable = true;
     remarkItem->setText(trimmed);
+    m_isUpdatingTable = false;
     if (auto *idItem = m_resultTable->item(row, ColId)) {
         const int dbId = idItem->data(Qt::UserRole).toInt();
         if (dbId > 0) {
@@ -906,12 +1030,251 @@ void ExperimentPage::editRowRemark(int row) {
     }
 }
 
+int ExperimentPage::findWidgetRow(QWidget *w, int col) const {
+    if (!m_resultTable || !w) return -1;
+    for (int r = 0; r < m_resultTable->rowCount(); ++r) {
+        if (m_resultTable->cellWidget(r, col) == w) {
+            return r;
+        }
+    }
+    return -1;
+}
+
+void ExperimentPage::applyRowTestTypeWidgets(int row, const QString &testType, bool isInteractiveChange) {
+    if (!m_resultTable || row < 0 || row >= m_resultTable->rowCount()) return;
+
+    const bool prevUpdating = m_isUpdatingTable;
+    m_isUpdatingTable = true;
+
+    const bool isCalib = isCalibTestType(testType);
+    const bool isStdTest = (testType == "标样测试");
+
+    if (auto *typeItem = m_resultTable->item(row, ColTestType)) {
+        typeItem->setText(testType);
+    }
+
+    auto setItemEditable = [this, row](int col, bool editable) {
+        if (auto *it = m_resultTable->item(row, col)) {
+            Qt::ItemFlags flags = Qt::ItemIsSelectable | Qt::ItemIsEnabled;
+            if (editable) flags |= Qt::ItemIsEditable;
+            it->setFlags(flags);
+        }
+    };
+
+    // 1. 方法列（样品测试/标样测试 使用下拉框，标液校准显示 "-"）
+    if (isCalib) {
+        m_resultTable->setCellWidget(row, ColMethod, nullptr);
+        if (auto *it = m_resultTable->item(row, ColMethod)) {
+            it->setText("-");
+        }
+        setItemEditable(ColMethod, false);
+    } else {
+        auto *methodCb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColMethod));
+        const QString prevMethod = methodCb ? methodCb->currentText()
+                                            : (m_resultTable->item(row, ColMethod)
+                                                   ? m_resultTable->item(row, ColMethod)->text()
+                                                   : QString());
+        if (!methodCb) {
+            methodCb = new QComboBox();
+            methodCb->setStyleSheet("padding: 2px 6px; font-size: 12px;");
+            const QStringList methods = currentMethodNames();
+            methodCb->addItems(methods);
+            const int idx = methodCb->findText(prevMethod);
+            methodCb->setCurrentIndex(idx >= 0 ? idx : 0);
+            connect(methodCb, &QComboBox::currentTextChanged, this, [this, methodCb](const QString &newMethod) {
+                const int r = findWidgetRow(methodCb, ColMethod);
+                if (r < 0) return;
+                if (auto *it = m_resultTable->item(r, ColMethod)) {
+                    const bool prev = m_isUpdatingTable;
+                    m_isUpdatingTable = true;
+                    it->setText(newMethod);
+                    m_isUpdatingTable = prev;
+                }
+                syncRowToDatabase(r);
+            });
+            m_resultTable->setCellWidget(row, ColMethod, methodCb);
+        }
+        if (auto *it = m_resultTable->item(row, ColMethod)) {
+            it->setText(methodCb->currentText());
+        }
+        setItemEditable(ColMethod, false);
+    }
+
+    // 2. 集液杯列（样品测试/标样测试 可下拉选 1号/2号，标液校准显示 "-"）
+    if (isCalib) {
+        m_resultTable->setCellWidget(row, ColCupChannel, nullptr);
+        if (auto *it = m_resultTable->item(row, ColCupChannel)) {
+            it->setText("-");
+        }
+        setItemEditable(ColCupChannel, false);
+    } else {
+        auto *cupCb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColCupChannel));
+        QString prevCup = cupCb ? cupCb->currentText()
+                                : (m_resultTable->item(row, ColCupChannel)
+                                       ? m_resultTable->item(row, ColCupChannel)->text().trimmed()
+                                       : QString());
+        if (prevCup != "1号" && prevCup != "2号") {
+            prevCup = "1号";
+        }
+        if (!cupCb) {
+            cupCb = new QComboBox();
+            cupCb->setStyleSheet("padding: 2px 4px; font-size: 12px;");
+            cupCb->addItems({"1号", "2号"});
+            cupCb->setCurrentIndex(prevCup == "2号" ? 1 : 0);
+            connect(cupCb, &QComboBox::currentTextChanged, this, [this, cupCb](const QString &newCup) {
+                const int r = findWidgetRow(cupCb, ColCupChannel);
+                if (r < 0) return;
+                if (auto *it = m_resultTable->item(r, ColCupChannel)) {
+                    const bool prev = m_isUpdatingTable;
+                    m_isUpdatingTable = true;
+                    it->setText(newCup);
+                    m_isUpdatingTable = prev;
+                }
+                syncRowToDatabase(r);
+            });
+            m_resultTable->setCellWidget(row, ColCupChannel, cupCb);
+        }
+        if (auto *it = m_resultTable->item(row, ColCupChannel)) {
+            it->setText(cupCb->currentText());
+        }
+        setItemEditable(ColCupChannel, false);
+    }
+
+    // 3. 样品名称列：若测试项为“标样测试”，使用下拉框选取氟/氯标样；否则直接在单元格中填写
+    if (isStdTest) {
+        QString curName = m_resultTable->item(row, ColSampleName)
+                              ? m_resultTable->item(row, ColSampleName)->text().trimmed()
+                              : QString();
+        auto *stdCb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColSampleName));
+        if (!stdCb) {
+            stdCb = new QComboBox();
+            stdCb->setStyleSheet("padding: 2px 6px; font-size: 12px;");
+            const QStringList stds = currentStandardNames();
+            stdCb->addItems(stds);
+            int idx = stdCb->findText(curName);
+            if (idx < 0 && !curName.isEmpty() && !isInteractiveChange) {
+                stdCb->addItem(curName);
+                idx = stdCb->findText(curName);
+            }
+            stdCb->setCurrentIndex(idx >= 0 ? idx : 0);
+            connect(stdCb, &QComboBox::currentTextChanged, this, [this, stdCb](const QString &newStd) {
+                const int r = findWidgetRow(stdCb, ColSampleName);
+                if (r < 0) return;
+                if (auto *it = m_resultTable->item(r, ColSampleName)) {
+                    const bool prev = m_isUpdatingTable;
+                    m_isUpdatingTable = true;
+                    it->setText(newStd);
+                    m_isUpdatingTable = prev;
+                }
+                syncRowToDatabase(r);
+            });
+            m_resultTable->setCellWidget(row, ColSampleName, stdCb);
+        }
+        if (auto *it = m_resultTable->item(row, ColSampleName)) {
+            it->setText(stdCb->currentText());
+        }
+        setItemEditable(ColSampleName, false);
+    } else {
+        QString curName = rowSampleName(row);
+        m_resultTable->setCellWidget(row, ColSampleName, nullptr);
+        if (isInteractiveChange) {
+            if (isCalib) {
+                if (testType == "Fk+Clt") curName = "NaF + 5mL NaCl标液";
+                else if (testType == "仅Fk") curName = "NaF标准液";
+                else if (testType == "仅Clt") curName = "5mL NaCl标准液";
+            } else if (curName.isEmpty() || curName.contains("NaCl标") || curName.contains("NaF标")) {
+                curName = "待测样品";
+            }
+        }
+        if (auto *it = m_resultTable->item(row, ColSampleName)) {
+            it->setText(curName);
+        }
+        setItemEditable(ColSampleName, true);
+    }
+
+    // 4. 重量与水份列（样品测试/标样测试 直接在表格中编辑，标液校准为只读 "-"）
+    if (isCalib) {
+        if (isInteractiveChange) {
+            if (auto *wIt = m_resultTable->item(row, ColWeight)) wIt->setText("-");
+            if (auto *mIt = m_resultTable->item(row, ColWater)) mIt->setText("-");
+        }
+        setItemEditable(ColWeight, false);
+        setItemEditable(ColWater, false);
+    } else {
+        if (auto *wIt = m_resultTable->item(row, ColWeight)) {
+            if (wIt->text().trimmed().isEmpty() || wIt->text().trimmed() == "-") {
+                wIt->setText("500.00");
+            }
+        }
+        if (auto *mIt = m_resultTable->item(row, ColWater)) {
+            if (mIt->text().trimmed().isEmpty() || mIt->text().trimmed() == "-") {
+                QString inheritedWater = "0.00";
+                for (int r = row - 1; r >= 0; --r) {
+                    if (isSampleOrStandardTestType(rowTestType(r))) {
+                        const QString wStr = m_resultTable->item(r, ColWater)->text().trimmed();
+                        if (!wStr.isEmpty() && wStr != "-") {
+                            inheritedWater = wStr;
+                            break;
+                        }
+                    }
+                }
+                mIt->setText(inheritedWater);
+            }
+        }
+        setItemEditable(ColWeight, true);
+        setItemEditable(ColWater, true);
+    }
+
+    // 5. 若是用户在表格内切换了尚未测试的行的测试项，同步更新待测占位符
+    if (isInteractiveChange) {
+        const QString st = m_resultTable->item(row, ColStatus)
+                               ? m_resultTable->item(row, ColStatus)->data(Qt::UserRole).toString()
+                               : QString();
+        if (st.isEmpty()) {
+            m_resultTable->item(row, ColFAirDried)->setText(testType == "仅Clt" ? "-" : "待测");
+            m_resultTable->item(row, ColFDry)->setText(isCalib ? "-" : "待测");
+            m_resultTable->item(row, ColClAirDried)->setText(testType == "仅Fk" ? "-" : "待测");
+            m_resultTable->item(row, ColClDry)->setText(isCalib ? "-" : "待测");
+
+            const QString fkPlace = (testType == "Fk+Clt" || testType == "仅Fk") ? "待测" : "-";
+            m_resultTable->item(row, ColFkV1)->setText(fkPlace);
+            m_resultTable->item(row, ColFkV2)->setText(fkPlace);
+            m_resultTable->item(row, ColFkV3)->setText(fkPlace);
+            m_resultTable->item(row, ColFkV4)->setText(fkPlace);
+            m_resultTable->item(row, ColFkV5)->setText(fkPlace);
+
+            const QString sampleFPlace = isCalib ? "-" : "待测";
+            m_resultTable->item(row, ColSampleFE1)->setText(sampleFPlace);
+            m_resultTable->item(row, ColSampleFE2)->setText(sampleFPlace);
+
+            const QString clPlace = (testType == "仅Fk") ? "-" : "待测";
+            m_resultTable->item(row, ColClAgno3Vol)->setText(clPlace);
+            m_resultTable->item(row, ColClEndpointMv)->setText(clPlace);
+        }
+    }
+
+    m_isUpdatingTable = prevUpdating;
+}
+
 void ExperimentPage::appendTableRow(const ExperimentRecord &rec) {
+    const bool prevUpdating = m_isUpdatingTable;
+    m_isUpdatingTable = true;
+
     const int row = m_resultTable->rowCount();
     m_resultTable->insertRow(row);
     const QString idStr = QString("%1").arg(rec.seqNo, 3, 10, QChar('0'));
+
+    // 若历史记录为“样品测试”但名称属于已登记标样，自动识别为“标样测试”以启用标样下拉框
+    QString effectiveTestType = rec.testType.trimmed();
+    if (effectiveTestType.isEmpty()) {
+        effectiveTestType = "样品测试";
+    } else if (effectiveTestType == "样品测试" &&
+               currentStandardNames().contains(rec.sampleName.trimmed())) {
+        effectiveTestType = "标样测试";
+    }
+
     const QStringList rowData = {
-        idStr, rec.testType, rec.methodName, "", rec.cupChannel, rec.sampleName,
+        idStr, effectiveTestType, rec.methodName, "", rec.cupChannel, rec.sampleName,
         rec.weightStr, rec.waterStr, rec.fAirVal, rec.fDryVal, rec.clAirVal, rec.clDryVal,
         rec.fkV1, rec.fkV2, rec.fkV3, rec.fkV4, rec.fkV5,
         rec.sampleFE1, rec.sampleFE2, rec.clAgno3Vol, rec.clEndpointMv,
@@ -920,15 +1283,17 @@ void ExperimentPage::appendTableRow(const ExperimentRecord &rec) {
     for (int col = 0; col < rowData.size(); ++col) {
         auto *item = new QTableWidgetItem(rowData[col]);
         item->setTextAlignment(Qt::AlignCenter);
+
+        // 仅允许样品名称、重量、水份、操作员、备注列直接编辑，其余列只读
+        Qt::ItemFlags flags = Qt::ItemIsSelectable | Qt::ItemIsEnabled;
+        if (col == ColSampleName || col == ColWeight || col == ColWater ||
+            col == ColOperator || col == ColRemark) {
+            flags |= Qt::ItemIsEditable;
+        }
+        item->setFlags(flags);
+
         if (col == ColId) {
             item->setData(Qt::UserRole, rec.id);
-        } else if (col == ColTestType) {
-            if (rec.testType == "Fk+Clt" || rec.testType == "仅Fk" || rec.testType == "仅Clt") {
-                item->setForeground(QBrush(QColor("#00897B")));
-                item->setFont(QFont("PingFang SC", 13, QFont::Bold));
-            } else {
-                item->setForeground(QBrush(QColor("#FF6D00")));
-            }
         }
         // 在 UserRole 中保留原始未校准实测值，用于后续更换方法重算或标样拟合
         if (col == ColFAirDried) {
@@ -951,29 +1316,76 @@ void ExperimentPage::appendTableRow(const ExperimentRecord &rec) {
         m_resultTable->setItem(row, col, item);
     }
 
-    if (rec.testType == "样品测试") {
-        auto *cb = new QComboBox();
-        QStringList methods = m_standardsPage
-                                  ? m_standardsPage->methodNames()
-                                  : QStringList{"煤炭氟氯标准方法", "矿石精粉通用方法"};
-        if (methods.isEmpty()) methods << "煤炭氟氯标准方法";
-        cb->addItems(methods);
-        const int idx = cb->findText(rec.methodName);
-        cb->setCurrentIndex(idx >= 0 ? idx : 0);
-        cb->setStyleSheet("padding: 2px 6px; font-size: 12px;");
-        const int dbId = rec.id;
-        connect(cb, &QComboBox::currentTextChanged, [this, dbId](const QString &newMethod) {
-            if (!m_isLoadingFromDb && dbId > 0) {
-                DatabaseManager::instance().updateExperimentMethod(dbId, newMethod);
-            }
-        });
-        m_resultTable->setCellWidget(row, ColMethod, cb);
-    }
+    // 测试项下拉框（支持切换“样品测试” / “标样测试” / “Fk+Clt” / “仅Fk” / “仅Clt”）
+    auto *typeCb = new QComboBox();
+    typeCb->addItems({"样品测试", "标样测试", "Fk+Clt", "仅Fk", "仅Clt"});
+    const int typeIdx = typeCb->findText(effectiveTestType);
+    typeCb->setCurrentIndex(typeIdx >= 0 ? typeIdx : 0);
+    typeCb->setStyleSheet("padding: 2px 6px; font-size: 12px;");
+    connect(typeCb, &QComboBox::currentTextChanged, this, [this, typeCb](const QString &newType) {
+        const int r = findWidgetRow(typeCb, ColTestType);
+        if (r < 0) return;
+        applyRowTestTypeWidgets(r, newType, true);
+        syncRowToDatabase(r);
+        emit fkCltChanged(latestFkCltRecord());
+    });
+    m_resultTable->setCellWidget(row, ColTestType, typeCb);
 
+    applyRowTestTypeWidgets(row, typeCb->currentText(), false);
     setRowStatus(row, rec.status);
+
+    m_isUpdatingTable = prevUpdating;
+}
+
+QString ExperimentPage::rowTestType(int row) const {
+    if (row < 0 || row >= m_resultTable->rowCount()) return QString();
+    if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColTestType))) {
+        return cb->currentText().trimmed();
+    }
+    if (auto *it = m_resultTable->item(row, ColTestType)) {
+        return it->text().trimmed();
+    }
+    return QString();
+}
+
+QString ExperimentPage::rowSampleName(int row) const {
+    if (row < 0 || row >= m_resultTable->rowCount()) return QString();
+    if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColSampleName))) {
+        return cb->currentText().trimmed();
+    }
+    if (auto *it = m_resultTable->item(row, ColSampleName)) {
+        return it->text().trimmed();
+    }
+    return QString();
+}
+
+QString ExperimentPage::rowCupChannel(int row) const {
+    if (row < 0 || row >= m_resultTable->rowCount()) return QString();
+    if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColCupChannel))) {
+        return cb->currentText().trimmed();
+    }
+    if (auto *it = m_resultTable->item(row, ColCupChannel)) {
+        return it->text().trimmed();
+    }
+    return QString();
+}
+
+void ExperimentPage::setRowCupChannel(int row, const QString &cupText) {
+    if (row < 0 || row >= m_resultTable->rowCount()) return;
+    if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColCupChannel))) {
+        const int idx = cb->findText(cupText);
+        if (idx >= 0) cb->setCurrentIndex(idx);
+    }
+    if (auto *it = m_resultTable->item(row, ColCupChannel)) {
+        const bool prev = m_isUpdatingTable;
+        m_isUpdatingTable = true;
+        it->setText(cupText);
+        m_isUpdatingTable = prev;
+    }
 }
 
 QString ExperimentPage::rowMethodName(int row) const {
+    if (row < 0 || row >= m_resultTable->rowCount()) return QString();
     if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColMethod))) {
         return cb->currentText().trimmed();
     }
@@ -984,11 +1396,16 @@ QString ExperimentPage::rowMethodName(int row) const {
 }
 
 void ExperimentPage::setRowMethodName(int row, const QString &methodName) {
+    if (row < 0 || row >= m_resultTable->rowCount()) return;
     if (auto *cb = qobject_cast<QComboBox*>(m_resultTable->cellWidget(row, ColMethod))) {
         const int idx = cb->findText(methodName);
         if (idx >= 0) cb->setCurrentIndex(idx);
-    } else if (auto *it = m_resultTable->item(row, ColMethod)) {
+    }
+    if (auto *it = m_resultTable->item(row, ColMethod)) {
+        const bool prev = m_isUpdatingTable;
+        m_isUpdatingTable = true;
         it->setText(methodName);
+        m_isUpdatingTable = prev;
     }
 }
 
@@ -1005,6 +1422,8 @@ QList<int> ExperimentPage::selectedRowsSorted() const {
 }
 
 void ExperimentPage::reindexTableRows() {
+    const bool prevUpdating = m_isUpdatingTable;
+    m_isUpdatingTable = true;
     QList<QPair<int, int>> idSeqPairs;
     for (int i = 0; i < m_resultTable->rowCount(); ++i) {
         const QString newId = QString("%1").arg(i + 1, 3, 10, QChar('0'));
@@ -1016,6 +1435,7 @@ void ExperimentPage::reindexTableRows() {
             }
         }
     }
+    m_isUpdatingTable = prevUpdating;
     if (!idSeqPairs.isEmpty()) {
         DatabaseManager::instance().updateExperimentSeqNumbers(idSeqPairs);
     }
@@ -1097,156 +1517,130 @@ double ExperimentPage::switchFChartToCalibrationMode(const QList<QPointF> &calib
 
     m_fChart->setTitle("氟 (F) 电极斜率校准曲线：lgC - 电压");
     m_fAxisX->setTitleText("lgC (C为F⁻离子浓度, μg/mL)");
-    m_fAxisX->setRange(minX - 0.5, maxX + 0.5);
-
-    const double yLow = std::min({minY, fitY1, fitY2}) - 25.0;
-    const double yHigh = std::max({maxY, fitY1, fitY2}) + 25.0;
     m_fAxisY->setTitleText("电压 (mV)");
-    m_fAxisY->setRange(yLow, yHigh);
+    ChartAxisHelper::autoScaleAxis(m_fAxisX, {m_fCalibScatterSeries, m_fCalibFitSeries}, true, 0.12, 0.2, false);
+    ChartAxisHelper::autoScaleAxis(m_fAxisY, {m_fCalibScatterSeries, m_fCalibFitSeries}, false, 0.12, 5.0, false);
 
     return qAbs(slope);
 }
 
+void ExperimentPage::updateFChartAxes() {
+    if (m_fVoltageSeries && m_fVoltageSeries->isVisible()) {
+        ChartAxisHelper::autoScaleAxis(m_fAxisX, {m_fVoltageSeries}, true, 0.05, 1.0, true);
+        ChartAxisHelper::autoScaleAxis(m_fAxisY, {m_fVoltageSeries}, false, 0.10, 2.0, false);
+    }
+}
+
+void ExperimentPage::updateClChartAxes() {
+    ChartAxisHelper::autoScaleAxis(m_clAxisX, {m_clVoltageSeries, m_clDerivativeSeries}, true, 0.05, 0.1, true);
+    ChartAxisHelper::autoScaleAxis(m_clAxisYVoltage, {m_clVoltageSeries}, false, 0.10, 2.0, false);
+    ChartAxisHelper::autoScaleAxis(m_clAxisYDeriv, {m_clDerivativeSeries}, false, 0.10, 1.0, true);
+}
+
 void ExperimentPage::onAddSampleClicked() {
-    QDialog dialog(this);
-    dialog.setWindowTitle("新增测试样品");
-    dialog.setFixedWidth(360);
+    // 直接在表格末尾新增一行，默认继承上一个样品（或上一行）的名称、水份、测试项与分析方法
+    const int rowCount = m_resultTable->rowCount();
+    const int nextSeq = rowCount + 1;
 
-    auto *dlgLayout = new QVBoxLayout(&dialog);
-    dlgLayout->setSpacing(15);
-    dlgLayout->setContentsMargins(20, 20, 20, 20);
+    const QStringList methods = currentMethodNames();
+    QString inheritedType = "样品测试";
+    QString inheritedMethod = methods.first();
+    QString inheritedCup = "1号";
+    QString inheritedName = "煤样-01";
+    QString inheritedWater = "0.00";
+    QString inheritedOperator = "张工";
 
-    auto *formLayout = new QFormLayout();
-    formLayout->setSpacing(12);
+    // 优先向上查找最近一行样品/标样记录继承名称和水份
+    bool foundSampleRow = false;
+    for (int r = rowCount - 1; r >= 0; --r) {
+        const QString rType = rowTestType(r);
+        if (isSampleOrStandardTestType(rType)) {
+            inheritedType = rType;
+            const QString mName = rowMethodName(r);
+            if (!mName.isEmpty() && mName != "-") {
+                inheritedMethod = mName;
+            }
+            const QString prevCup = rowCupChannel(r);
+            inheritedCup = (prevCup == "1号") ? "2号" : "1号";
 
-    auto *typeCombo = new QComboBox();
-    typeCombo->addItems({"样品测试", "Fk+Clt", "仅Fk", "仅Clt"});
-
-    auto *methodCombo = new QComboBox();
-    if (m_standardsPage && !m_standardsPage->methodNames().isEmpty()) {
-        methodCombo->addItems(m_standardsPage->methodNames());
-    } else {
-        methodCombo->addItems({"煤炭氟氯标准方法", "矿石精粉通用方法"});
+            const QString sName = rowSampleName(r);
+            if (!sName.isEmpty() && sName != "-") {
+                inheritedName = sName;
+            }
+            if (auto *waterIt = m_resultTable->item(r, ColWater)) {
+                const QString wStr = waterIt->text().trimmed();
+                if (!wStr.isEmpty() && wStr != "-") {
+                    inheritedWater = wStr;
+                }
+            }
+            if (auto *opIt = m_resultTable->item(r, ColOperator)) {
+                const QString opStr = opIt->text().trimmed();
+                if (!opStr.isEmpty()) {
+                    inheritedOperator = opStr;
+                }
+            }
+            foundSampleRow = true;
+            break;
+        }
     }
 
-    auto *cupCombo = new QComboBox();
-    cupCombo->addItems({"1号", "2号"});
-
-    auto *nameEdit = new QLineEdit();
-    nameEdit->setPlaceholderText("例如：煤样-04");
-
-    auto *weightSpin = new QDoubleSpinBox();
-    weightSpin->setRange(0.01, 5000.00);
-    weightSpin->setDecimals(2);
-    weightSpin->setSuffix(" mg");
-    weightSpin->setValue(500.00);
-
-    auto *waterSpin = new QDoubleSpinBox();
-    waterSpin->setRange(0.0, 99.0);
-    waterSpin->setDecimals(2);
-    waterSpin->setSuffix(" %");
-    waterSpin->setValue(0.00);
-
-    auto *opEdit = new QLineEdit("张工");
-    auto *remarkEdit = new QLineEdit();
-    remarkEdit->setPlaceholderText("选填备注信息");
-
-    auto *testContentHint = new QLabel();
-    testContentHint->setWordWrap(true);
-    testContentHint->setStyleSheet("font-size: 12px; color: #00897B; background-color: #E0F2F1; border-radius: 4px; padding: 6px 8px;");
-    testContentHint->setText("测试内容：1、滴定氟电极斜率；2、加入5mL氯化钠标准液后的银电极终点电压");
-    testContentHint->setVisible(false);
-
-    connect(typeCombo, &QComboBox::currentTextChanged,
-            [methodCombo, cupCombo, weightSpin, waterSpin, nameEdit, testContentHint](const QString &text) {
-        if (text == "Fk+Clt" || text == "仅Fk" || text == "仅Clt") {
-            methodCombo->setEnabled(false);
-            cupCombo->setEnabled(false);
-            weightSpin->setEnabled(false);
-            waterSpin->setEnabled(false);
-            testContentHint->setVisible(true);
-            if (nameEdit->text().isEmpty()) nameEdit->setPlaceholderText("例如：NaF + 5mL NaCl标液");
-        } else {
-            methodCombo->setEnabled(true);
-            cupCombo->setEnabled(true);
-            weightSpin->setEnabled(true);
-            waterSpin->setEnabled(true);
-            testContentHint->setVisible(false);
-            nameEdit->setPlaceholderText("例如：煤样-04");
+    // 若表格中仅有标液校准行，仍尝试从最后一行继承名称与操作员
+    if (!foundSampleRow && rowCount > 0) {
+        const int lastRow = rowCount - 1;
+        const QString sName = rowSampleName(lastRow);
+        if (!sName.isEmpty() && sName != "-") {
+            inheritedName = sName;
         }
-    });
-
-    formLayout->addRow("测试项:", typeCombo);
-    formLayout->addRow("分析方法:", methodCombo);
-    formLayout->addRow("集液杯:", cupCombo);
-    formLayout->addRow("样品名称:", nameEdit);
-    formLayout->addRow("样品重量:", weightSpin);
-    formLayout->addRow("水份含量:", waterSpin);
-    formLayout->addRow("操作员:", opEdit);
-    formLayout->addRow("备注:", remarkEdit);
-
-    dlgLayout->addLayout(formLayout);
-    dlgLayout->addWidget(testContentHint);
-
-    auto *btnRow = new QHBoxLayout();
-    auto *cancelBtn = new QPushButton("取消");
-    cancelBtn->setObjectName("SecondaryBtn");
-    auto *okBtn = new QPushButton("确认添加");
-    okBtn->setObjectName("PrimaryBtn");
-
-    btnRow->addStretch();
-    btnRow->addWidget(cancelBtn);
-    btnRow->addWidget(okBtn);
-    dlgLayout->addLayout(btnRow);
-
-    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
-    connect(okBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
-
-    if (dialog.exec() == QDialog::Accepted) {
-        const QString testType = typeCombo->currentText();
-        const bool isCalib = (testType == "Fk+Clt" || testType == "仅Fk" || testType == "仅Clt");
-        const QString methodName = isCalib ? "-" : methodCombo->currentText();
-        QString sampleName = nameEdit->text().trimmed();
-        if (sampleName.isEmpty()) {
-            sampleName = (testType == "Fk+Clt") ? "Fk+Clt标液" : "待测样品-未命名";
+        if (auto *waterIt = m_resultTable->item(lastRow, ColWater)) {
+            const QString wStr = waterIt->text().trimmed();
+            if (!wStr.isEmpty() && wStr != "-") {
+                inheritedWater = wStr;
+            }
         }
-        const QString weightStr = isCalib ? "-" : QString::number(weightSpin->value(), 'f', 2);
-        const QString waterStr = isCalib ? "-" : QString::number(waterSpin->value(), 'f', 2);
-        const QString dryPlaceholder = isCalib ? "-" : "待测";
-        const int nextSeq = m_resultTable->rowCount() + 1;
-        const QString opName = opEdit->text().trimmed().isEmpty() ? "默认操作员" : opEdit->text().trimmed();
+        if (auto *opIt = m_resultTable->item(lastRow, ColOperator)) {
+            const QString opStr = opIt->text().trimmed();
+            if (!opStr.isEmpty()) {
+                inheritedOperator = opStr;
+            }
+        }
+    }
 
-        ExperimentRecord rec;
-        rec.seqNo = nextSeq;
-        rec.testType = testType;
-        rec.methodName = methodName;
-        rec.status = "";
-        rec.cupChannel = isCalib ? "-" : cupCombo->currentText();
-        rec.sampleName = sampleName;
-        rec.weightStr = weightStr;
-        rec.waterStr = waterStr;
-        rec.fAirVal = "待测";
-        rec.fDryVal = dryPlaceholder;
-        rec.clAirVal = "待测";
-        rec.clDryVal = dryPlaceholder;
-        if (testType == "Fk+Clt" || testType == "仅Fk") {
-            rec.fkV1 = rec.fkV2 = rec.fkV3 = rec.fkV4 = rec.fkV5 = "待测";
-        }
-        if (!isCalib) {
-            rec.sampleFE1 = "待测";
-            rec.sampleFE2 = "待测";
-        }
-        if (testType != "仅Fk") {
-            rec.clAgno3Vol = "待测";
-            rec.clEndpointMv = "待测";
-        }
-        rec.testTime = "等待运行";
-        rec.operatorName = opName;
-        rec.remark = remarkEdit->text().trimmed();
-        rec.id = DatabaseManager::instance().addExperimentRecord(rec);
+    ExperimentRecord rec;
+    rec.seqNo = nextSeq;
+    rec.testType = inheritedType;
+    rec.methodName = inheritedMethod;
+    rec.status = "";
+    rec.cupChannel = inheritedCup;
+    rec.sampleName = inheritedName;
+    rec.weightStr = "500.00";
+    rec.waterStr = inheritedWater;
+    rec.fAirVal = "待测";
+    rec.fDryVal = "待测";
+    rec.clAirVal = "待测";
+    rec.clDryVal = "待测";
+    rec.fkV1 = "-";
+    rec.fkV2 = "-";
+    rec.fkV3 = "-";
+    rec.fkV4 = "-";
+    rec.fkV5 = "-";
+    rec.sampleFE1 = "待测";
+    rec.sampleFE2 = "待测";
+    rec.clAgno3Vol = "待测";
+    rec.clEndpointMv = "待测";
+    rec.testTime = "等待运行";
+    rec.operatorName = inheritedOperator;
+    rec.remark = "";
+    rec.id = DatabaseManager::instance().addExperimentRecord(rec);
 
-        appendTableRow(rec);
-        m_resultTable->selectRow(m_resultTable->rowCount() - 1);
+    appendTableRow(rec);
+
+    const int newRow = m_resultTable->rowCount() - 1;
+    m_resultTable->scrollToBottom();
+    m_resultTable->selectRow(newRow);
+    // 默认聚焦到“重量 (mg)”单元格，方便继承名称和水份后直接录入新样称重
+    if (auto *weightItem = m_resultTable->item(newRow, ColWeight)) {
+        m_resultTable->setCurrentItem(weightItem);
+        m_resultTable->editItem(weightItem);
     }
 }
 
@@ -1256,11 +1650,18 @@ void ExperimentPage::onDeleteSampleClicked() {
         QMessageBox::information(this, "提示", "请先在数据表中点击选中要删除的样品行！");
         return;
     }
+    if (m_isRunning && currentRow == m_workflowTargetRow) {
+        QMessageBox::warning(this, "无法删除", "该样品当前正在执行滴定实验，请先停止实验后再删除！");
+        return;
+    }
+    if (m_workflowTargetRow >= 0 && currentRow < m_workflowTargetRow) {
+        m_workflowTargetRow--;
+    }
     if (currentRow == m_activeTestRow) {
         m_simTimer->stop();
         m_simDemoBtn->setText("⚡ 模拟波形");
         m_activeTestRow = -1;
-    } else if (currentRow < m_activeTestRow) {
+    } else if (m_activeTestRow >= 0 && currentRow < m_activeTestRow) {
         m_activeTestRow--;
     }
     if (auto *idItem = m_resultTable->item(currentRow, ColId)) {
@@ -1286,7 +1687,7 @@ void ExperimentPage::onRecalculateClicked() {
     int recalcCount = 0;
     QString lastUsedInfo;
     for (int row : rows) {
-        if (m_resultTable->item(row, ColTestType)->text() != "样品测试") continue;
+        if (!isSampleOrStandardTestType(rowTestType(row))) continue;
 
         QTableWidgetItem *fAirItem = m_resultTable->item(row, ColFAirDried);
         QTableWidgetItem *clAirItem = m_resultTable->item(row, ColClAirDried);
@@ -1307,6 +1708,7 @@ void ExperimentPage::onRecalculateClicked() {
         const FkCltRecord fkClt = latestFkCltRecord(rowDate.isValid() ? rowDate : QDate::currentDate());
 
         bool rowUpdated = false;
+        m_isUpdatingTable = true;
 
         // 重新计算氟含量
         bool okF = false;
@@ -1341,6 +1743,8 @@ void ExperimentPage::onRecalculateClicked() {
             rowUpdated = true;
         }
 
+        m_isUpdatingTable = false;
+
         if (rowUpdated) {
             syncRowToDatabase(row);
             recalcCount++;
@@ -1352,7 +1756,7 @@ void ExperimentPage::onRecalculateClicked() {
     }
 
     if (recalcCount == 0) {
-        QMessageBox::warning(this, "无法重新计算", "所选行中没有有效实测数据的“样品测试”记录！");
+        QMessageBox::warning(this, "无法重新计算", "所选行中没有有效实测数据的“样品测试 / 标样测试”记录！");
     } else {
         QMessageBox::information(this, "重新计算完成",
                                  QString("已完成 %1 行样品结果的重新计算。\n最近基准：%2")
@@ -1383,11 +1787,11 @@ void ExperimentPage::onFitStandardsClicked() {
 
     for (int row : rows) {
         const QString id = m_resultTable->item(row, ColId)->text();
-        const QString testType = m_resultTable->item(row, ColTestType)->text();
+        const QString testType = rowTestType(row);
         const QString status = m_resultTable->item(row, ColStatus)->data(Qt::UserRole).toString();
-        const QString name = m_resultTable->item(row, ColSampleName)->text().trimmed();
+        const QString name = rowSampleName(row);
 
-        if (testType != "样品测试") {
+        if (!isSampleOrStandardTestType(testType)) {
             invalidReasons << QString("第 %1 行（%2）：测试项为 %3，非标样测试记录").arg(id, name, testType);
             continue;
         }
@@ -1477,6 +1881,7 @@ void ExperimentPage::onFitStandardsClicked() {
     }
 
     // 拟合完成后，用计算后的值替代实验界面的实测显示值（原始实测值保留在 UserRole）
+    m_isUpdatingTable = true;
     for (const FitRowInfo &info : fTargetRows) {
         const double fDryCalc = fitted.fSlope * info.rawDryVal + fitted.fIntercept;
         const double fAirCalc = fDryCalc * (100.0 - info.moisture) / 100.0;
@@ -1495,6 +1900,7 @@ void ExperimentPage::onFitStandardsClicked() {
         setRowMethodName(info.row, fitted.name);
         syncRowToDatabase(info.row);
     }
+    m_isUpdatingTable = false;
 
     QString summary = QString("已拟合方法「%1」，并用拟合计算值替代了所选标样实测值：\n").arg(fitted.name);
     if (fPoints.size() >= 2) {
@@ -1553,7 +1959,7 @@ void ExperimentPage::onTableContextMenu(const QPoint &pos) {
         m_resultTable->selectRow(row);
     }
 
-    const QString testType = m_resultTable->item(row, ColTestType)->text();
+    const QString testType = rowTestType(row);
     QMenu menu(this);
 
     QAction *clearAct = menu.addAction("清除标记（待测试）");
@@ -1563,32 +1969,37 @@ void ExperimentPage::onTableContextMenu(const QPoint &pos) {
     });
     menu.addSeparator();
 
-    if (testType == "Fk+Clt") {
+    if (isCalibTestType(testType)) {
         QAction *titratingAct = menu.addAction("标记为：滴定中");
         QAction *doneAct = menu.addAction("标记为：滴定完成");
         connect(titratingAct, &QAction::triggered, [this, row]() {
             setRowStatus(row, "滴定中");
             emit fkCltChanged(latestFkCltRecord());
         });
-        connect(doneAct, &QAction::triggered, [this, row]() {
+        connect(doneAct, &QAction::triggered, [this, row, testType]() {
+            m_isUpdatingTable = true;
             setRowStatus(row, "滴定完成");
             const QList<QPointF> pts = defaultCalibrationPoints(58.9);
-            const double fittedSlope = switchFChartToCalibrationMode(pts);
-            m_resultTable->item(row, ColFAirDried)->setText(QString("斜率: %1 mV").arg(fittedSlope, 0, 'f', 1));
+            const double fittedSlope = (testType == "仅Clt") ? 58.9 : switchFChartToCalibrationMode(pts);
+            m_resultTable->item(row, ColFAirDried)->setText(
+                testType == "仅Clt" ? "-" : QString("斜率: %1 mV").arg(fittedSlope, 0, 'f', 1));
             m_resultTable->item(row, ColFDry)->setText("-");
-            m_resultTable->item(row, ColClAirDried)->setText("终点: 248.5 mV");
+            m_resultTable->item(row, ColClAirDried)->setText(testType == "仅Fk" ? "-" : "终点: 248.5 mV");
             m_resultTable->item(row, ColClDry)->setText("-");
-            if (pts.size() >= 5) {
+            if (testType != "仅Clt" && pts.size() >= 5) {
                 m_resultTable->item(row, ColFkV1)->setText(QString::number(pts[0].y(), 'f', 1));
                 m_resultTable->item(row, ColFkV2)->setText(QString::number(pts[1].y(), 'f', 1));
                 m_resultTable->item(row, ColFkV3)->setText(QString::number(pts[2].y(), 'f', 1));
                 m_resultTable->item(row, ColFkV4)->setText(QString::number(pts[3].y(), 'f', 1));
                 m_resultTable->item(row, ColFkV5)->setText(QString::number(pts[4].y(), 'f', 1));
             }
-            m_resultTable->item(row, ColClAgno3Vol)->setText("2.500");
-            m_resultTable->item(row, ColClEndpointMv)->setText("248.5");
+            if (testType != "仅Fk") {
+                m_resultTable->item(row, ColClAgno3Vol)->setText("2.500");
+                m_resultTable->item(row, ColClEndpointMv)->setText("248.5");
+            }
             m_resultTable->item(row, ColTestTime)->setText(
                 QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
+            m_isUpdatingTable = false;
             syncRowToDatabase(row);
             emit fkCltChanged(latestFkCltRecord());
         });
@@ -1611,11 +2022,11 @@ void ExperimentPage::onTableContextMenu(const QPoint &pos) {
 void ExperimentPage::onSimulateStep() {
     m_simTick++;
     const QString activeType = (m_activeTestRow >= 0 && m_activeTestRow < m_resultTable->rowCount())
-                                   ? m_resultTable->item(m_activeTestRow, ColTestType)->text()
+                                   ? rowTestType(m_activeTestRow)
                                    : "样品测试";
 
     if (m_activeTestRow >= 0 && m_activeTestRow < m_resultTable->rowCount()) {
-        if (activeType == "Fk+Clt") {
+        if (isCalibTestType(activeType)) {
             if (m_simTick == 1) setRowStatus(m_activeTestRow, "滴定中");
         } else {
             if (m_simTick == 1) setRowStatus(m_activeTestRow, "分解中");
@@ -1628,24 +2039,30 @@ void ExperimentPage::onSimulateStep() {
         m_simDemoBtn->setText("⚡ 模拟波形");
         const QString nowStr = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
         if (m_activeTestRow >= 0 && m_activeTestRow < m_resultTable->rowCount()) {
+            m_isUpdatingTable = true;
             setRowStatus(m_activeTestRow, "滴定完成");
             m_resultTable->item(m_activeTestRow, ColTestTime)->setText(nowStr);
-            if (activeType == "Fk+Clt") {
+            if (isCalibTestType(activeType)) {
                 const QList<QPointF> pts = defaultCalibrationPoints(58.9);
-                const double fittedSlope = switchFChartToCalibrationMode(pts);
-                m_resultTable->item(m_activeTestRow, ColFAirDried)->setText(QString("斜率: %1 mV").arg(fittedSlope, 0, 'f', 1));
+                const double fittedSlope = (activeType == "仅Clt") ? 58.9 : switchFChartToCalibrationMode(pts);
+                m_resultTable->item(m_activeTestRow, ColFAirDried)->setText(
+                    activeType == "仅Clt" ? "-" : QString("斜率: %1 mV").arg(fittedSlope, 0, 'f', 1));
                 m_resultTable->item(m_activeTestRow, ColFDry)->setText("-");
-                m_resultTable->item(m_activeTestRow, ColClAirDried)->setText("终点: 248.5 mV");
+                m_resultTable->item(m_activeTestRow, ColClAirDried)->setText(
+                    activeType == "仅Fk" ? "-" : "终点: 248.5 mV");
                 m_resultTable->item(m_activeTestRow, ColClDry)->setText("-");
-                if (pts.size() >= 5) {
+                if (activeType != "仅Clt" && pts.size() >= 5) {
                     m_resultTable->item(m_activeTestRow, ColFkV1)->setText(QString::number(pts[0].y(), 'f', 1));
                     m_resultTable->item(m_activeTestRow, ColFkV2)->setText(QString::number(pts[1].y(), 'f', 1));
                     m_resultTable->item(m_activeTestRow, ColFkV3)->setText(QString::number(pts[2].y(), 'f', 1));
                     m_resultTable->item(m_activeTestRow, ColFkV4)->setText(QString::number(pts[3].y(), 'f', 1));
                     m_resultTable->item(m_activeTestRow, ColFkV5)->setText(QString::number(pts[4].y(), 'f', 1));
                 }
-                m_resultTable->item(m_activeTestRow, ColClAgno3Vol)->setText("2.500");
-                m_resultTable->item(m_activeTestRow, ColClEndpointMv)->setText("248.5");
+                if (activeType != "仅Fk") {
+                    m_resultTable->item(m_activeTestRow, ColClAgno3Vol)->setText("2.500");
+                    m_resultTable->item(m_activeTestRow, ColClEndpointMv)->setText("248.5");
+                }
+                m_isUpdatingTable = false;
                 emit fkCltChanged(latestFkCltRecord());
             } else {
                 // 计算样品含量时，自动带入当天或最近一次 Fk 斜率与 Clt 终点电压及所选方法
@@ -1665,14 +2082,15 @@ void ExperimentPage::onSimulateStep() {
                 m_resultTable->item(m_activeTestRow, ColFDry)->setText(formatDryBasis(fAirAdj, moisture));
                 m_resultTable->item(m_activeTestRow, ColClAirDried)->setText(QString::number(clAirAdj, 'f', 1));
                 m_resultTable->item(m_activeTestRow, ColClDry)->setText(formatDryBasis(clAirAdj, moisture));
-                const QString cupText = m_resultTable->item(m_activeTestRow, ColCupChannel)->text().trimmed();
+                const QString cupText = rowCupChannel(m_activeTestRow);
                 if (cupText.isEmpty() || cupText == "-") {
-                    m_resultTable->item(m_activeTestRow, ColCupChannel)->setText("1号");
+                    setRowCupChannel(m_activeTestRow, "1号");
                 }
                 m_resultTable->item(m_activeTestRow, ColSampleFE1)->setText("-118.4");
                 m_resultTable->item(m_activeTestRow, ColSampleFE2)->setText("-149.2");
                 m_resultTable->item(m_activeTestRow, ColClAgno3Vol)->setText("1.450");
                 m_resultTable->item(m_activeTestRow, ColClEndpointMv)->setText(QString::number(fkClt.cltEndpointMv, 'f', 1));
+                m_isUpdatingTable = false;
             }
             syncRowToDatabase(m_activeTestRow);
             if (activeType != "仅Fk") {
@@ -1689,6 +2107,7 @@ void ExperimentPage::onSimulateStep() {
     const double t = m_simTick;
     const double fVolt = -50.0 - 180.0 * (1.0 - qExp(-t / 25.0));
     m_fVoltageSeries->append(t, fVolt);
+    updateFChartAxes();
 
     const double vol = (m_simTick / 100.0) * 5.0;
     const double clVolt = 120.0 + 260.0 / (1.0 + qExp(-(vol - 2.5) * 4.5));
@@ -1696,6 +2115,7 @@ void ExperimentPage::onSimulateStep() {
 
     m_clVoltageSeries->append(vol, clVolt);
     m_clDerivativeSeries->append(vol, deriv);
+    updateClChartAxes();
     m_simClPoints.append({m_simTick, vol, clVolt, deriv});
 
     m_pumpPosLabel->setText(QString("💉 硝酸银注射泵位置: <b>%1 mL</b>").arg(vol, 0, 'f', 3));
@@ -1709,7 +2129,7 @@ FkCltRecord ExperimentPage::latestFkCltRecord(const QDate &targetDate) const {
 
     const QRegularExpression numRe(R"((-?\d+(?:\.\d+)?))");
     for (int r = 0; r < m_resultTable->rowCount(); ++r) {
-        if (m_resultTable->item(r, ColTestType)->text() != "Fk+Clt") continue;
+        if (rowTestType(r) != "Fk+Clt") continue;
         const QString status = m_resultTable->item(r, ColStatus)->data(Qt::UserRole).toString();
         if (status != "滴定完成") continue;
 

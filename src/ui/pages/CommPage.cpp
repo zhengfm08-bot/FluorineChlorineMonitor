@@ -190,7 +190,7 @@ void CommPage::setupUi() {
         m_moduleCards.append({defs[i].name, defs[i].addr, badgeLbl, statusNote, true});
         setModuleStatus(i, true, "心跳响应正常 (12 ms)");
 
-        connect(pingBtn, &QPushButton::clicked, [this, i]() {
+        connect(pingBtn, &QPushButton::clicked, this, [this, i]() {
             if ((i == 1 || i == 2) && !m_moduleCards[0].online) {
                 setModuleStatus(i, false, "上级滴定模块离线，无法通讯");
                 appendLog(QString("单模块检测 [%1] -> 失败（上级滴定模块离线）").arg(m_moduleCards[i].name));
@@ -261,6 +261,7 @@ void CommPage::setupUi() {
 
     m_logEdit = new QPlainTextEdit();
     m_logEdit->setReadOnly(true);
+    m_logEdit->setMaximumBlockCount(1500);
     m_logEdit->setStyleSheet("background-color: #FAFBFC; border: 1px solid #E4E7ED; border-radius: 5px; "
                              "font-family: Menlo, Monaco, monospace; font-size: 12px; color: #37474F;");
     logLayout->addWidget(m_logEdit);
@@ -365,7 +366,7 @@ void CommPage::onClientConnected() {
     m_connBadge->setStyleSheet("background-color: #E8F5E9; color: #2E7D32; border: 1px solid #81C784; "
                                "border-radius: 10px; padding: 3px 12px; font-size: 12px; font-weight: bold;");
     m_connectBtn->setText("🔌 断开连接");
-    appendLog(QString("TCP 连接成功: %1:%2 (启动 Modbus 100–125 轮询)")
+    appendLog(QString("TCP 连接成功: %1:%2 (启动 Modbus 100–127 轮询)")
                   .arg(m_ipEdit->text(), QString::number(m_portSpin->value())));
     onRefreshModulesClicked();
 }

@@ -4,7 +4,10 @@
  */
 
 #include "ParamsPage.h"
+#include "ui/ChartAxisHelper.h"
 
+#include <QCoreApplication>
+#include <QDir>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -12,14 +15,22 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QScrollArea>
+#include <QSettings>
 #include <QVBoxLayout>
 #include <QtCharts/QChart>
 #include <algorithm>
+
+namespace {
+QString paramsIniFilePath() {
+    return QDir(QCoreApplication::applicationDirPath()).filePath("FluorineChlorineParams.ini");
+}
+} // namespace
 
 ParamsPage::ParamsPage(ModbusClient *client, QWidget *parent)
     : QWidget(parent), m_client(client) {
     setupUi();
     setupCharts();
+    loadSavedParams();
 
     m_tempSimTimer = new QTimer(this);
     connect(m_tempSimTimer, &QTimer::timeout, this, &ParamsPage::onTempSimStep);
@@ -27,20 +38,15 @@ ParamsPage::ParamsPage(ModbusClient *client, QWidget *parent)
     connect(m_sendBtn, &QPushButton::clicked, this, &ParamsPage::onSendClicked);
     connect(m_resetBtn, &QPushButton::clicked, this, &ParamsPage::onResetClicked);
 
-    connect(m_simTempBtn, &QPushButton::clicked, [this]() {
+    connect(m_simTempBtn, &QPushButton::clicked, this, [this]() {
         if (m_tempSimTimer->isActive()) {
             m_tempSimTimer->stop();
             m_simTempBtn->setText("⚡ 模拟温控曲线");
         } else {
-            m_tempSimTick = 0;
+            if (!m_isPageActive || !isVisible()) return;
+            clearChartsData();
             m_simFurnaceTemp = 25.0;
             m_simCondenserTemp = 24.0;
-            m_furnaceTempSeries->clear();
-            m_furnacePowerSeries->clear();
-            m_condenserTempSeries->clear();
-            m_condenserPowerSeries->clear();
-            m_furnaceAxisX->setRange(0, 60);
-            m_condenserAxisX->setRange(0, 60);
             m_tempSimTimer->start(250);
             m_simTempBtn->setText("⏸ 停止温控模拟");
         }
@@ -582,33 +588,218 @@ void ParamsPage::setupCharts() {
     m_condenserChartView->setChart(condenserChart);
 }
 
-void ParamsPage::updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry) {
-    if (!m_tempSimTimer || !m_tempSimTimer->isActive()) {
-        if (m_furnaceTempSeries && m_furnacePowerSeries) {
-            m_furnaceTempSeries->append(sampleTick, telemetry.furnaceTempC);
-            m_furnacePowerSeries->append(sampleTick, telemetry.heatDutyPct);
-            if (m_furnaceTempSeries->count() > 60) {
-                m_furnaceTempSeries->remove(0);
-                m_furnacePowerSeries->remove(0);
-            }
-            if (m_furnaceAxisX) {
-                m_furnaceAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
+void ParamsPage::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    setPageActive(true);
+}
+
+void ParamsPage::hideEvent(QHideEvent *event) {
+    setPageActive(false);
+    QWidget::hideEvent(event);
+}
+
+void ParamsPage::setPageActive(bool active) {
+    if (m_isPageActive == active) {
+        if (!active) clearChartsData();
+        return;
+    }
+    m_isPageActive = active;
+    if (active) {
+        m_telemetryTick = 0;
+    } else {
+        if (m_tempSimTimer && m_tempSimTimer->isActive()) {
+            m_tempSimTimer->stop();
+            if (m_simTempBtn) {
+                m_simTempBtn->setText("⚡ 模拟温控曲线");
             }
         }
-        if (m_condenserTempSeries) {
-            m_condenserTempSeries->append(sampleTick, telemetry.condenserTempC);
-            if (m_condenserTempSeries->count() > 60) {
-                m_condenserTempSeries->remove(0);
-            }
-            if (m_condenserAxisX) {
-                m_condenserAxisX->setRange(std::max(0, sampleTick - 60), std::max(60, sampleTick));
-            }
-        }
+        clearChartsData();
     }
 }
 
+void ParamsPage::clearChartsData() {
+    if (m_furnaceTempSeries) m_furnaceTempSeries->clear();
+    if (m_furnacePowerSeries) m_furnacePowerSeries->clear();
+    if (m_condenserTempSeries) m_condenserTempSeries->clear();
+    if (m_condenserPowerSeries) m_condenserPowerSeries->clear();
+
+    m_tempSimTick = 0;
+    m_telemetryTick = 0;
+
+    if (m_furnaceAxisX) m_furnaceAxisX->setRange(0, 60);
+    if (m_furnaceAxisYTemp) m_furnaceAxisYTemp->setRange(0, 1200);
+    if (m_furnaceAxisYPower) m_furnaceAxisYPower->setRange(0, 100);
+    if (m_condenserAxisX) m_condenserAxisX->setRange(0, 60);
+    if (m_condenserAxisYTemp) m_condenserAxisYTemp->setRange(-20, 50);
+    if (m_condenserAxisYPower) m_condenserAxisYPower->setRange(0, 100);
+}
+
+void ParamsPage::updateFurnaceChartAxes() {
+    ChartAxisHelper::autoScaleAxis(m_furnaceAxisX, {m_furnaceTempSeries, m_furnacePowerSeries}, true, 0.02, 1.0, true);
+    ChartAxisHelper::autoScaleAxis(m_furnaceAxisYTemp, {m_furnaceTempSeries}, false, 0.10, 1.0, false);
+    ChartAxisHelper::autoScaleAxis(m_furnaceAxisYPower, {m_furnacePowerSeries}, false, 0.10, 2.0, true);
+}
+
+void ParamsPage::updateCondenserChartAxes() {
+    ChartAxisHelper::autoScaleAxis(m_condenserAxisX, {m_condenserTempSeries, m_condenserPowerSeries}, true, 0.02, 1.0, true);
+    ChartAxisHelper::autoScaleAxis(m_condenserAxisYTemp, {m_condenserTempSeries}, false, 0.10, 0.5, false);
+    ChartAxisHelper::autoScaleAxis(m_condenserAxisYPower, {m_condenserPowerSeries}, false, 0.10, 2.0, true);
+}
+
+void ParamsPage::updateTelemetry(int sampleTick, const ModbusTelemetry &telemetry) {
+    Q_UNUSED(sampleTick);
+    if (!m_isPageActive || !isVisible()) {
+        return;
+    }
+    if (m_tempSimTimer && m_tempSimTimer->isActive()) {
+        return;
+    }
+
+    constexpr int kMaxPoints = 120;
+    m_telemetryTick++;
+    const double t = static_cast<double>(m_telemetryTick);
+
+    if (m_furnaceTempSeries && m_furnacePowerSeries) {
+        m_furnaceTempSeries->append(t, telemetry.furnaceTempC);
+        m_furnacePowerSeries->append(t, telemetry.heatDutyPct);
+        while (m_furnaceTempSeries->count() > kMaxPoints) {
+            m_furnaceTempSeries->remove(0);
+        }
+        while (m_furnacePowerSeries->count() > kMaxPoints) {
+            m_furnacePowerSeries->remove(0);
+        }
+        updateFurnaceChartAxes();
+    }
+    if (m_condenserTempSeries) {
+        m_condenserTempSeries->append(t, telemetry.condenserTempC);
+        while (m_condenserTempSeries->count() > kMaxPoints) {
+            m_condenserTempSeries->remove(0);
+        }
+        updateCondenserChartAxes();
+    }
+}
+
+void ParamsPage::loadSavedParams() {
+    QSettings s(paramsIniFilePath(), QSettings::IniFormat);
+    if (!s.contains("furnace/targetTemp")) return;
+
+    m_furnaceTempSpin->setValue(s.value("furnace/targetTemp", 1100.0).toDouble());
+    m_furnaceOffsetSpin->setValue(s.value("furnace/offsetTemp", 0.0).toDouble());
+    m_pidKpSpin->setValue(s.value("furnace/pidKp", 10.0).toDouble());
+    m_pidKiSpin->setValue(s.value("furnace/pidKi", 0.50).toDouble());
+    m_pidKdSpin->setValue(s.value("furnace/pidKd", 1.00).toDouble());
+    m_condenserTempSpin->setValue(s.value("condenser/targetTemp", 5.0).toDouble());
+
+    m_pushStep300Spin->setValue(s.value("pusher/step300", 1200).toInt());
+    m_pushStay300Spin->setValue(s.value("pusher/stay300", 60).toInt());
+    m_pushStep600Spin->setValue(s.value("pusher/step600", 2600).toInt());
+    m_pushStay600Spin->setValue(s.value("pusher/stay600", 90).toInt());
+    m_pushStep900Spin->setValue(s.value("pusher/step900", 4200).toInt());
+    m_pushStay900Spin->setValue(s.value("pusher/stay900", 120).toInt());
+    m_pushStep1100Spin->setValue(s.value("pusher/step1100", 5800).toInt());
+    m_pushStay1100Spin->setValue(s.value("pusher/stay1100", 180).toInt());
+
+    m_cup1FeedTimeSpin->setValue(s.value("cups/cup1FeedTime", 12).toInt());
+    m_cup1WashCountSpin->setValue(s.value("cups/cup1WashCount", 3).toInt());
+    m_cup2FeedTimeSpin->setValue(s.value("cups/cup2FeedTime", 12).toInt());
+    m_cup2WashCountSpin->setValue(s.value("cups/cup2WashCount", 3).toInt());
+    m_titrationCupVolSpin->setValue(s.value("cups/titrationCupVol", 100.00).toDouble());
+    m_titrationCupWashTimeSpin->setValue(s.value("cups/titrationCupWashTime", 15).toInt());
+
+    m_syringeVolSpin->setValue(s.value("syringe/totalVol", 5.00).toDouble());
+    m_syringeStepsSpin->setValue(s.value("syringe/totalSteps", 24000).toInt());
+    m_syringeBacklashSpin->setValue(s.value("syringe/backlash", 80).toInt());
+    m_agno3ConcSpin->setValue(s.value("syringe/agno3Conc", 0.0100).toDouble());
+
+    m_tisabRangeSpin->setValue(s.value("plunger/tisabRange", 10000.0).toDouble());
+    m_tisabAddVolSpin->setValue(s.value("plunger/tisabAddVol", 20.00).toDouble());
+    m_nafRangeSpin->setValue(s.value("plunger/nafRange", 5000.0).toDouble());
+    m_nafConcSpin->setValue(s.value("plunger/nafConc", 100.00).toDouble());
+    m_naclRangeSpin->setValue(s.value("plunger/naclRange", 5000.0).toDouble());
+    m_naclConcSpin->setValue(s.value("plunger/naclConc", 1.000).toDouble());
+    m_h2so4RangeSpin->setValue(s.value("plunger/h2so4Range", 10000.0).toDouble());
+    m_h2so4AddVolSpin->setValue(s.value("plunger/h2so4AddVol", 5.00).toDouble());
+
+    const int modeVal = s.value("titration/mode", static_cast<int>(ExperimentModels::TitrationMode::Dynamic)).toInt();
+    const int modeIdx = m_titrationModeCombo->findData(modeVal);
+    m_titrationModeCombo->setCurrentIndex(modeIdx >= 0 ? modeIdx : 0);
+
+    m_fixedStepSpin->setValue(s.value("titration/fixedSteps", 120).toInt());
+    m_dynLargeStepSpin->setValue(s.value("titration/dynLargeSteps", 240).toInt());
+    m_dynSmallStepSpin->setValue(s.value("titration/dynSmallSteps", 40).toInt());
+    m_dynThresholdSpin->setValue(s.value("titration/dynThreshold", 230.0).toDouble());
+    m_adaptTargetDeltaSpin->setValue(s.value("titration/adaptTargetDelta", 5.0).toDouble());
+    m_adaptFloorDeltaSpin->setValue(s.value("titration/adaptFloorDelta", 0.5).toDouble());
+    m_stabWindowSpin->setValue(s.value("titration/stabWindow", 5).toInt());
+    m_stabDeltaSpin->setValue(s.value("titration/stabDelta", 0.10).toDouble());
+    m_fkNaFSeqEdit->setText(s.value("titration/fkNaFSeq", "1, 2, 2, 2, 3").toString());
+    m_sampleNaFVolSpin->setValue(s.value("titration/sampleNaFVol", 1.0).toDouble());
+    m_cltNaClVolSpin->setValue(s.value("titration/cltNaClVol", 5.0).toDouble());
+    m_drainTimeSpin->setValue(s.value("titration/drainTime", 10).toInt());
+    m_valveDelayOffSpin->setValue(s.value("titration/valveDelayOff", 5).toInt());
+    m_gbt3558Check->setChecked(s.value("titration/useGbt3558", false).toBool());
+}
+
+void ParamsPage::saveParamsToStorage() const {
+    QSettings s(paramsIniFilePath(), QSettings::IniFormat);
+    s.setValue("furnace/targetTemp", m_furnaceTempSpin->value());
+    s.setValue("furnace/offsetTemp", m_furnaceOffsetSpin->value());
+    s.setValue("furnace/pidKp", m_pidKpSpin->value());
+    s.setValue("furnace/pidKi", m_pidKiSpin->value());
+    s.setValue("furnace/pidKd", m_pidKdSpin->value());
+    s.setValue("condenser/targetTemp", m_condenserTempSpin->value());
+
+    s.setValue("pusher/step300", m_pushStep300Spin->value());
+    s.setValue("pusher/stay300", m_pushStay300Spin->value());
+    s.setValue("pusher/step600", m_pushStep600Spin->value());
+    s.setValue("pusher/stay600", m_pushStay600Spin->value());
+    s.setValue("pusher/step900", m_pushStep900Spin->value());
+    s.setValue("pusher/stay900", m_pushStay900Spin->value());
+    s.setValue("pusher/step1100", m_pushStep1100Spin->value());
+    s.setValue("pusher/stay1100", m_pushStay1100Spin->value());
+
+    s.setValue("cups/cup1FeedTime", m_cup1FeedTimeSpin->value());
+    s.setValue("cups/cup1WashCount", m_cup1WashCountSpin->value());
+    s.setValue("cups/cup2FeedTime", m_cup2FeedTimeSpin->value());
+    s.setValue("cups/cup2WashCount", m_cup2WashCountSpin->value());
+    s.setValue("cups/titrationCupVol", m_titrationCupVolSpin->value());
+    s.setValue("cups/titrationCupWashTime", m_titrationCupWashTimeSpin->value());
+
+    s.setValue("syringe/totalVol", m_syringeVolSpin->value());
+    s.setValue("syringe/totalSteps", m_syringeStepsSpin->value());
+    s.setValue("syringe/backlash", m_syringeBacklashSpin->value());
+    s.setValue("syringe/agno3Conc", m_agno3ConcSpin->value());
+
+    s.setValue("plunger/tisabRange", m_tisabRangeSpin->value());
+    s.setValue("plunger/tisabAddVol", m_tisabAddVolSpin->value());
+    s.setValue("plunger/nafRange", m_nafRangeSpin->value());
+    s.setValue("plunger/nafConc", m_nafConcSpin->value());
+    s.setValue("plunger/naclRange", m_naclRangeSpin->value());
+    s.setValue("plunger/naclConc", m_naclConcSpin->value());
+    s.setValue("plunger/h2so4Range", m_h2so4RangeSpin->value());
+    s.setValue("plunger/h2so4AddVol", m_h2so4AddVolSpin->value());
+
+    s.setValue("titration/mode", m_titrationModeCombo->currentData().toInt());
+    s.setValue("titration/fixedSteps", m_fixedStepSpin->value());
+    s.setValue("titration/dynLargeSteps", m_dynLargeStepSpin->value());
+    s.setValue("titration/dynSmallSteps", m_dynSmallStepSpin->value());
+    s.setValue("titration/dynThreshold", m_dynThresholdSpin->value());
+    s.setValue("titration/adaptTargetDelta", m_adaptTargetDeltaSpin->value());
+    s.setValue("titration/adaptFloorDelta", m_adaptFloorDeltaSpin->value());
+    s.setValue("titration/stabWindow", m_stabWindowSpin->value());
+    s.setValue("titration/stabDelta", m_stabDeltaSpin->value());
+    s.setValue("titration/fkNaFSeq", m_fkNaFSeqEdit->text().trimmed());
+    s.setValue("titration/sampleNaFVol", m_sampleNaFVolSpin->value());
+    s.setValue("titration/cltNaClVol", m_cltNaClVolSpin->value());
+    s.setValue("titration/drainTime", m_drainTimeSpin->value());
+    s.setValue("titration/valveDelayOff", m_valveDelayOffSpin->value());
+    s.setValue("titration/useGbt3558", m_gbt3558Check->isChecked());
+    s.sync();
+}
+
 void ParamsPage::onSaveClicked() {
-    QMessageBox::information(this, "保存成功", "实验与设备参数已保存至本地配置。");
+    saveParamsToStorage();
+    QMessageBox::information(this, "保存成功", "实验与设备参数已保存至本地配置文件。");
 }
 
 void ParamsPage::onResetClicked() {
@@ -656,7 +847,8 @@ void ParamsPage::onResetClicked() {
     m_valveDelayOffSpin->setValue(5);
     m_gbt3558Check->setChecked(false);
 
-    QMessageBox::information(this, "已恢复默认", "所有参数已恢复为出厂默认值。");
+    saveParamsToStorage();
+    QMessageBox::information(this, "已恢复默认", "所有参数已恢复为出厂默认值并同步保存。");
 }
 
 void ParamsPage::onSendClicked() {
@@ -711,6 +903,10 @@ void ParamsPage::onSendClicked() {
 }
 
 void ParamsPage::onTempSimStep() {
+    if (!m_isPageActive || !isVisible()) {
+        return;
+    }
+
     m_tempSimTick++;
     const double fTarget = m_furnaceTempSpin->value() + m_furnaceOffsetSpin->value();
     const double fErr = fTarget - m_simFurnaceTemp;
@@ -730,21 +926,18 @@ void ParamsPage::onTempSimStep() {
         cPower = qBound(8.0, 22.0 + (m_tempSimTick % 3 - 1) * 2.0, 100.0);
     }
 
+    constexpr int kMaxPoints = 120;
     const double tSec = m_tempSimTick;
     m_furnaceTempSeries->append(tSec, m_simFurnaceTemp);
     m_furnacePowerSeries->append(tSec, fPower);
     m_condenserTempSeries->append(tSec, m_simCondenserTemp);
     m_condenserPowerSeries->append(tSec, cPower);
 
-    if (m_furnaceTempSeries->count() > 60) {
-        m_furnaceTempSeries->remove(0);
-        m_furnacePowerSeries->remove(0);
-        m_condenserTempSeries->remove(0);
-        m_condenserPowerSeries->remove(0);
-    }
+    while (m_furnaceTempSeries->count() > kMaxPoints) m_furnaceTempSeries->remove(0);
+    while (m_furnacePowerSeries->count() > kMaxPoints) m_furnacePowerSeries->remove(0);
+    while (m_condenserTempSeries->count() > kMaxPoints) m_condenserTempSeries->remove(0);
+    while (m_condenserPowerSeries->count() > kMaxPoints) m_condenserPowerSeries->remove(0);
 
-    const double xMin = std::max(0.0, tSec - 60.0);
-    const double xMax = std::max(60.0, tSec);
-    m_furnaceAxisX->setRange(xMin, xMax);
-    m_condenserAxisX->setRange(xMin, xMax);
+    updateFurnaceChartAxes();
+    updateCondenserChartAxes();
 }

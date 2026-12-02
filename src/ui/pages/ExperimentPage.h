@@ -68,8 +68,11 @@ public slots:
     /// 当【标样和方法】页面方法列表变化时，同步刷新表格各行的方法下拉框
     void syncMethodChoices(const QStringList &methodNames);
 
+    /// 当【标样和方法】页面氟/氯标样列表变化时，同步刷新表格“标样测试”行的样品名称下拉框
+    void syncStandardChoices(const QStringList &standardNames);
+
 private slots:
-    void onAddSampleClicked();                  ///< 弹出新增样品对话框
+    void onAddSampleClicked();                  ///< 直接在表格末尾新增一行（继承上一样的名称和水份）
     void onDeleteSampleClicked();               ///< 删除当前选中的样品行
     void onRecalculateClicked();                ///< 按所选方法与最新 Fk/Clt 重新计算选中样品
     void onFitStandardsClicked();               ///< 选取已完成滴定的标样拟合曲线并替换实测值
@@ -91,15 +94,25 @@ private:
     void loadRecordsFromDatabase();
     void syncRowToDatabase(int row) const;
     void appendTableRow(const ExperimentRecord &rec);
+    void applyRowTestTypeWidgets(int row, const QString &testType, bool isInteractiveChange = false);
+    int findWidgetRow(QWidget *w, int col) const;
+    QStringList currentStandardNames() const;
+    QStringList currentMethodNames() const;
     void editRowRemark(int row);
     void reindexTableRows();
 
+    QString rowTestType(int row) const;
+    QString rowSampleName(int row) const;
+    QString rowCupChannel(int row) const;
+    void setRowCupChannel(int row, const QString &cupText);
     QString rowMethodName(int row) const;
     void setRowMethodName(int row, const QString &methodName);
     QList<int> selectedRowsSorted() const;
 
     void switchFChartToMeasurementMode();
     double switchFChartToCalibrationMode(const QList<QPointF> &calibPoints);
+    void updateFChartAxes();
+    void updateClChartAxes();
 
     // 顶部控制按钮
     QPushButton *m_startStopBtn = nullptr;
@@ -148,6 +161,7 @@ private:
     bool m_isRunning = false;
     bool m_isHeating = false;
     bool m_isLoadingFromDb = false;
+    bool m_isUpdatingTable = false;
     int m_simTick = 0;
     QList<ClTitrationPoint> m_simClPoints;
     int m_activeTestRow = -1;

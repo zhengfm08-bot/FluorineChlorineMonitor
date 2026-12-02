@@ -95,6 +95,12 @@ void AnalyzerMainWindow::setupConnections() {
     // 左侧导航菜单项切换右侧页面
     connect(m_navList, &QListWidget::currentRowChanged, m_pageStack, &QStackedWidget::setCurrentIndex);
 
+    // 仅当切换至【参数设置】界面时才记录温控波形，离开后立即清空波形数据防内存溢出
+    connect(m_pageStack, &QStackedWidget::currentChanged, this, [this](int index) {
+        m_paramsPage->setPageActive(m_pageStack->widget(index) == m_paramsPage);
+    });
+    m_paramsPage->setPageActive(m_pageStack->currentWidget() == m_paramsPage);
+
     // 下位机遥测数据与异常日志广播至主窗口/通讯日志
     connect(m_modbusClient, &ModbusClient::telemetryUpdated,
             this, &AnalyzerMainWindow::onTelemetryUpdated);
@@ -112,9 +118,11 @@ void AnalyzerMainWindow::setupConnections() {
     m_experimentPage->setParamsPage(m_paramsPage);
     connect(m_standardsMethodsPage, &StandardsMethodsPage::methodsChanged,
             m_experimentPage, &ExperimentPage::syncMethodChoices);
+    connect(m_standardsMethodsPage, &StandardsMethodsPage::standardsChanged,
+            m_experimentPage, &ExperimentPage::syncStandardChoices);
     connect(m_experimentPage, &ExperimentPage::fkCltChanged,
             m_standardsMethodsPage, &StandardsMethodsPage::applyFkCltRecord);
-    connect(m_standardsMethodsPage, &StandardsMethodsPage::syncFkCltRequested, [this]() {
+    connect(m_standardsMethodsPage, &StandardsMethodsPage::syncFkCltRequested, this, [this]() {
         m_standardsMethodsPage->applyFkCltRecord(m_experimentPage->latestFkCltRecord());
     });
     m_standardsMethodsPage->applyFkCltRecord(m_experimentPage->latestFkCltRecord());
